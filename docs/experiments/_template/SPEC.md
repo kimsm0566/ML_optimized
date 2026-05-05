@@ -1,8 +1,8 @@
-# 실험 명세
+# 구현/재현 명세
 
 ## 메타데이터
 
-- 실험 id:
+- 작업 id:
 - 기준 문서:
 - 상태:
 - 담당자:
@@ -10,19 +10,17 @@
 ## 고정 조건
 
 - dataset:
-- partition type:
-- n_clients:
-- n_client_data:
-- batch_size:
-- n_epochs:
-- n_rounds:
-- algorithm:
-- model type:
-- channel type:
-- snr setting:
-- compressed dimension:
-- pruning threshold:
-- beta schedule:
+- preprocessing:
+- model or algorithm:
+- training budget:
+- evaluation procedure:
+- container image:
+- container launch command:
+- dependencies or framework version:
+- hardware assumption:
+- GPU requirement:
+- GPU device or count:
+- prompt or tool assumption:
 - seed set:
 
 ## 변경 변수
@@ -34,7 +32,7 @@
 - static validation:
 - smoke run:
 - matched comparison:
-- robustness extension:
+- extension or ablation:
 
 ## 산출물
 

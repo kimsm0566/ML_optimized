@@ -2,22 +2,32 @@
 
 ## Mission
 
-This repository should support research that improves the communication-performance trade-off under communication constraints.
+This repository should support agent-assisted research work in three modes:
+
+- research trend surveys
+- paper reading, explanation, and summarization
+- paper implementation and reproduction
 
 Primary objective:
 
-- increase or preserve task performance while reducing communication cost
+- help the user reach a source-grounded understanding quickly
+- turn papers and ideas into executable artifacts with minimal ambiguity
 
 Secondary objective:
 
-- improve robustness across channel conditions, SNR regimes, and random seeds
+- keep work reproducible, attributable, and easy for future agents to continue
+- preserve a clear boundary between source claims, our synthesis, and validated local results
 
-Treat all performance claims as comparative. A change is only an improvement if it beats a matched baseline under controlled conditions.
+Treat every claim as one of:
+
+- source-backed claim
+- our interpretation or synthesis
+- locally validated result
 
 ## How To Use This File
 
 - Use this file as the short entry point, not the full manual.
-- Keep detailed process, experiment, and evaluation guidance under `docs/`.
+- Keep detailed process, workflow, and evaluation guidance under `docs/`.
 - Keep Markdown documentation under `docs/`, not under `src/`, unless there is a strong reason not to.
 
 ## Repository Reality
@@ -30,36 +40,42 @@ Treat all performance claims as comparative. A change is only an improvement if 
 
 - `docs/agent_behavior_rules.md`
 - `docs/research_harness_summary.md`
+- `docs/agent_operating_model.md`
 
-## Research Workflow
+## Default Workflow
 
 1. Start from a clear hypothesis.
-2. For substantial experiments or behavior-changing code work, use a dated, versioned folder under `docs/experiments/`.
-3. Draft `PLAN.md` before execution so the user can review and refine the approach.
-4. After alignment, write or update `SPEC.md` with agreed fixed conditions and validation path.
-5. Make the smallest code change that tests one concrete idea.
-6. Run the smallest feasible validation before broad sweeps.
-7. Record meaningful runs in a results ledger.
-8. Report wins, regressions, and unknowns.
+2. Identify the task mode: survey, paper note, or implementation.
+3. For surveys, gather dated sources and synthesize points of agreement, disagreement, and uncertainty.
+4. For paper notes, separate author claims from our interpretation and implementation implications.
+5. For substantial implementation or reproduction work, use a dated, versioned folder under `docs/experiments/`.
+6. Draft `PLAN.md` before large edits or runs so the approach is reviewable, including the intended Docker and GPU setup.
+7. After alignment, write or update `SPEC.md` when fixed conditions and validation criteria matter.
+8. Run implementation and evaluation work inside Docker with GPU enabled; if GPU execution is unavailable, stop and document the blockage instead of silently falling back to CPU.
+9. Implement the smallest runnable slice first.
+10. Validate proportionally and record meaningful outcomes.
+11. Report wins, regressions, ambiguities, and unknowns.
+
+## Evidence Rules
+
+- Literature statements should be traceable to cited sources.
+- Implementation statements should be traceable to code and validation.
+- Do not present a paper's claimed result as our reproduced result unless we verified it locally.
+- Do not present a partially implemented idea as a faithful reproduction.
 
 ## Reproducibility Rules
 
-When changing training or evaluation logic, preserve or explicitly re-document:
+When changing implementation or evaluation logic, preserve or explicitly re-document:
 
 - dataset
-- partition type
-- number of clients
-- client data size
-- batch size
-- number of local epochs
-- number of rounds
-- algorithm
-- model type
-- channel type
-- training SNR or SNR range
-- compressed dimension
-- pruning threshold
-- beta schedule
+- preprocessing
+- model or algorithm
+- training budget
+- evaluation procedure
+- container image and launch assumptions
+- dependency or framework assumptions
+- GPU requirement and device assumptions
+- prompt or tool assumptions when agent behavior affects outputs
 - seed set
 - result path
 
@@ -67,20 +83,23 @@ Do not silently change defaults that would invalidate earlier comparisons.
 
 ## Evaluation Rules
 
-- Do not claim improvement from a single-seed run unless the task is explicitly a smoke test.
-- Always report communication cost with accuracy.
-- Prefer matched comparisons with the same seed set and run budget.
-- If fixed conditions differ from the baseline, label the run exploratory rather than claim-making.
+- Surveys should distinguish facts, synthesis, and speculation.
+- Paper notes should distinguish what the authors stated from what we infer.
+- Implementation claims should be proportional to the validation level.
+- Prefer matched comparisons when judging two implementations.
+- If fixed conditions differ from the baseline or reference, label the run exploratory rather than claim-making.
 
 ## Validation Expectations
 
 - Docs-only changes: verify links, paths, and cross-references.
 - Python changes: run `python -m py_compile` on touched files.
-- Training or eval logic changes: run the smallest feasible smoke check and state exactly what was and was not validated.
+- Implementation or eval logic changes: run the smallest feasible smoke check and state exactly what was and was not validated.
 
 ## Documentation Policy
 
 - `AGENTS.md` should stay short and stable.
 - Detailed operational knowledge belongs in `docs/`.
 - Plans are first-class artifacts.
+- Put trend surveys under `docs/surveys/`.
+- Put per-paper notes under `docs/papers/`.
 - Keep file and folder names ASCII-friendly even when document bodies are written in Korean.

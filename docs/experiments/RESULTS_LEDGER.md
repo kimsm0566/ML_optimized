@@ -1,6 +1,6 @@
 # Results Ledger
 
-Append one concise row per meaningful run or decision.
+Append one concise row per meaningful implementation run or durable research decision.
 
-| experiment_id | hypothesis | fixed_conditions | seeds | main_result | decision | artifact_path |
-| --- | --- | --- | --- | --- | --- | --- |
+| artifact_id | category | objective | fixed_conditions | evidence_level | main_result | decision | artifact_path |
+| --- | --- | --- | --- | --- | --- | --- | --- |

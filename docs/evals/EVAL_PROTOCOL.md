@@ -1,52 +1,63 @@
 # Evaluation Protocol
 
-This file defines how to evaluate changes without overstating results.
+This file defines how to evaluate research outputs without overstating confidence.
 
-## Evaluation Objective
+## Output Types
 
-The target is not accuracy alone.
+- survey artifacts
+- paper notes
+- implementation or reproduction work
 
-Canonical evaluation asks:
-
-- does a change improve the communication-performance frontier?
-- does the gain hold under matched experimental conditions?
-- does the gain survive variation across seeds and channel conditions?
-
-## Primary Metrics
-
-- final test accuracy
-- cumulative communication cost in MB
-
-## Secondary Metrics
-
-- accuracy over rounds
-- loss over rounds
-- multi-SNR accuracy curve
-- average and worst-case SNR performance
-- seed mean and seed standard deviation
-
-## Evaluation Levels
+## Evidence Levels
 
 - Level 0: static validation
-- Level 1: smoke run
-- Level 2: matched comparison
-- Level 3: robustness evaluation
+  - links, paths, formatting, and basic consistency checks
+- Level 1: source-grounded synthesis
+  - statements are attributed to dated sources and uncertainties are explicit
+- Level 2: smoke implementation
+  - the code path runs far enough to prove basic integration
+- Level 3: matched reproduction or comparison
+  - the setup is controlled well enough to support a stronger claim
 
-## Comparison Contract
+## Survey Checks
 
-Do not compare runs as if they were equivalent when any of the following changed without being explicitly controlled for:
+- source quality and recency
+- clarity about scope and date window
+- explicit agreement, disagreement, and open questions
+- separation of fact, synthesis, and speculation
 
-- default hyperparameters
-- result schema
-- data partition semantics
+## Paper Note Checks
+
+- complete citation and links
+- accurate problem and method summary
+- explicit assumptions and limitations
+- implementation implications are called out separately from paper claims
+
+## Implementation Comparison Contract
+
+Do not compare two implementations as if they were equivalent when any of the following changed without being explicitly controlled for:
+
+- code revision
+- container image or container launch configuration
+- dependency versions
+- dataset or preprocessing
+- training budget
 - evaluation behavior
 - seed set
-- communication accounting logic
+- hardware assumptions
+- GPU model or GPU count
+- prompt or tool settings if agent behavior materially affects the run
 
 ## Claim Language
 
-- smoke only: "runs successfully" or "promising"
-- single matched run: "candidate improvement"
-- repeated matched runs with stable gains: "supported improvement"
+- Level 0: "documented" or "statically verified"
+- Level 1: "source-backed summary" or "current survey synthesis"
+- Level 2: "runs successfully" or "implementation smoke passed"
+- Level 3: "candidate reproduction" or "supported comparison", depending on the strength of the control
 
 Avoid strong claim language when the comparison contract is not satisfied.
+
+## Execution Environment Rule
+
+- Standard implementation and evaluation runs should execute inside Docker with GPU enabled.
+- If a run does not use Docker or GPU, mark it clearly as blocked, non-standard, or exploratory and avoid presenting it as a matched experiment run.

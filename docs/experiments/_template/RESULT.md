@@ -1,8 +1,8 @@
-# 실험 결과
+# 구현/재현 결과
 
 ## 메타데이터
 
-- 실험 id:
+- 작업 id:
 - 상태: 진행중 | 완료 | 중단
 - 최종 업데이트:
 
@@ -14,10 +14,18 @@
 
 - 
 
+## 실행 환경
+
+- container image:
+- container launch command:
+- GPU 사용 여부:
+- GPU device:
+
 ## 주요 결과
 
-- accuracy:
-- communication cost:
+- evidence level:
+- main validated outcome:
+- comparison note:
 - 기타:
 
 ## 해석
