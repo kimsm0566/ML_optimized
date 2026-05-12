@@ -1,352 +1,275 @@
 """
-Device/Edge/Cloud parameter estimation for AHFLP.
+Paper-faithful parameter estimation for AHFLP (Su et al. 2025, Algorithm 1).
 
-Implements Algorithm 1 parameter estimation procedures from the paper.
+All formulas trace to the paper:
+
+  Device Estimation:    Eq.(32)–(33)   ρ_{i,j}, β_{i,j}
+  Edge Estimation:      Eq.(34)–(35)   ∇F_i(w),  δ_{i,j}
+  Cloud Estimation:     Eq.(36)–(37)   ∇F(w),    Δ_i
+  Weighted aggregation: Eq.(38)–(41)   ρ, β, δ, Δ
+
+The estimator runs once per cloud interval, just before the cloud aggregation,
+using the global model w from the start of the interval (i.e. w^{q-1}) and
+the device's locally-trained model w_{i,j}. The same dataset is used for both
+forward passes on each device, matching the paper:
+
+  "each device computes F_{i,j}(w_{i,j}) and F_{i,j}(w) using the same data."
 """
 from __future__ import annotations
 
+import math
+from collections import OrderedDict
 from dataclasses import dataclass, field
-from typing import Dict, List
+from typing import Dict, Iterable, List, Tuple
 
 import torch
 from torch import nn
 from torch.utils.data import DataLoader
 
-from src.hfl.convergence import (
-    ConvergenceParameters,
-    EstimationState,
-    estimate_cloud_parameters,
-    estimate_device_parameters,
-    estimate_edge_parameters,
-    update_estimation_state,
-)
-from src.hfl.parameters import clone_state_dict, load_state_dict
+from src.hfl.convergence import ConvergenceParameters
+from src.hfl.parameters import ParameterDict, load_state_dict
 
 
-@dataclass
+@dataclass(frozen=True)
 class EstimationConfig:
-    """Configuration for parameter estimation."""
-    # Estimation frequency
-    estimate_every_local_rounds: int = 1
-    # Smoothing factor for exponential moving average
-    smoothing_factor: float = 0.1
-    # Minimum values to prevent numerical issues
-    min_rho: float = 0.01
-    min_beta: float = 0.01
-    min_delta: float = 0.001
-    min_Delta: float = 0.001
+    """Numerical floor for ‖w_{i,j} − w‖ to keep Eq.(32)/(33) well-defined."""
+
+    min_param_diff: float = 1e-8
 
 
 @dataclass
 class DeviceEstimationResult:
-    """Result of device-level parameter estimation."""
+    """Per-device output of Eq.(32)–(33), plus the gradient at w needed by Edge Estimation."""
+
     device_id: str
-    rho: float  # ρ - continuity parameter
-    beta: float  # β - smoothness parameter
-    loss_value: float
-    gradient_norm: float
+    edge_id: str
+    num_samples: int                 # D_{i,j}
+    rho: float                       # ρ_{i,j}, Eq.(32)
+    beta: float                      # β_{i,j}, Eq.(33)
+    loss_at_global: float            # F_{i,j}(w)
+    loss_at_local: float             # F_{i,j}(w_{i,j})
+    grad_at_global: ParameterDict    # ∇F_{i,j}(w)
 
 
 @dataclass
 class EdgeEstimationResult:
-    """Result of edge-level parameter estimation."""
+    """Per-edge output of Eq.(34)–(35)."""
+
     edge_id: str
-    delta: float  # δ - device-edge gradient divergence
-    device_count: int
-    avg_gradient_divergence: float
+    num_samples: int                          # D_i = Σ_j D_{i,j}
+    grad_at_global: ParameterDict             # ∇F_i(w), Eq.(34)
+    delta_per_device: Dict[str, float]        # δ_{i,j}, Eq.(35)
+    device_results: List[DeviceEstimationResult]
 
 
 @dataclass
 class CloudEstimationResult:
-    """Result of cloud-level parameter estimation."""
-    Delta: float  # Δ - edge-cloud gradient divergence
-    edge_count: int
-    avg_gradient_divergence: float
+    """Cloud-level outputs and the four global aggregates per Eq.(36)–(41)."""
+
+    grad_at_global: ParameterDict             # ∇F(w), Eq.(36)
+    Delta_per_edge: Dict[str, float]          # Δ_i, Eq.(37)
+    rho: float                                # ρ, Eq.(40)
+    beta: float                               # β, Eq.(41)
+    delta: float                              # δ, Eq.(39)
+    Delta: float                              # Δ, Eq.(38)
+    total_samples: int                        # D
 
 
 class ParameterEstimator:
-    """Manages parameter estimation across the hierarchical FL system."""
-    
-    def __init__(self, config: EstimationConfig = None):
+    """Stateless per-interval estimator. Algorithm 1 lines 33–40."""
+
+    def __init__(self, config: EstimationConfig | None = None) -> None:
         self.config = config or EstimationConfig()
-        self.estimation_state = EstimationState(
-            device_rho={},
-            device_beta={},
-            edge_delta={},
-            cloud_Delta=0.1,
-            global_rho=0.1,
-            global_beta=0.1,
-            global_delta=0.01,
-            global_Delta=0.01,
-        )
-        
-    def estimate_device_parameters(
+
+    # ---- Device Estimation, Eq.(32)–(33) -----------------------------------
+
+    def estimate_device(
         self,
         *,
         device_id: str,
+        edge_id: str,
         model: nn.Module,
-        global_state: Dict[str, torch.Tensor],
-        local_state: Dict[str, torch.Tensor],
+        global_state: ParameterDict,
+        local_state: ParameterDict,
         data_loader: DataLoader,
         criterion: nn.Module,
         device: str,
     ) -> DeviceEstimationResult:
-        """
-        Perform device-level parameter estimation.
-        
-        This estimates ρ (continuity) and β (smoothness) parameters
-        by analyzing the relationship between model parameters and gradients.
-        """
-        # Compute gradient at global model
-        load_state_dict(model, global_state)
-        model.eval()
-        global_gradients = self._compute_gradients(model, data_loader, criterion, device)
-        global_loss = self._compute_loss(model, data_loader, criterion, device)
-        
-        # Compute gradient at local model  
-        load_state_dict(model, local_state)
-        model.eval()
-        local_gradients = self._compute_gradients(model, data_loader, criterion, device)
-        local_loss = self._compute_loss(model, data_loader, criterion, device)
-        
-        # Use convergence module's estimation function
-        rho_est, beta_est = estimate_device_parameters(
-            global_model=global_state,
-            local_model=local_state,
-            local_gradients=local_gradients,
-        )
-        
-        # Apply smoothing and bounds
-        if device_id in self.estimation_state.device_rho:
-            old_rho = self.estimation_state.device_rho[device_id]
-            old_beta = self.estimation_state.device_beta[device_id]
-            rho_est = (1 - self.config.smoothing_factor) * old_rho + self.config.smoothing_factor * rho_est
-            beta_est = (1 - self.config.smoothing_factor) * old_beta + self.config.smoothing_factor * beta_est
-        
-        rho_est = max(self.config.min_rho, rho_est)
-        beta_est = max(self.config.min_beta, beta_est)
-        
-        # Compute gradient norm for diagnostics
-        gradient_norm = 0.0
-        for grad_tensor in local_gradients.values():
-            gradient_norm += torch.norm(grad_tensor).item() ** 2
-        gradient_norm = gradient_norm ** 0.5
-        
+        loss_global, grad_global = _loss_and_grad(model, global_state, data_loader, criterion, device)
+        loss_local, grad_local = _loss_and_grad(model, local_state, data_loader, criterion, device)
+
+        param_diff = max(_l2_norm_of_diff(local_state, global_state), self.config.min_param_diff)
+
+        # Eq.(32) — ρ_{i,j} = |F_{i,j}(w_{i,j}) − F_{i,j}(w)| / ‖w_{i,j} − w‖
+        rho_ij = abs(loss_local - loss_global) / param_diff
+        # Eq.(33) — β_{i,j} = ‖∇F_{i,j}(w_{i,j}) − ∇F_{i,j}(w)‖ / ‖w_{i,j} − w‖
+        beta_ij = _l2_norm_of_diff(grad_local, grad_global) / param_diff
+
+        num_samples = len(data_loader.dataset)  # D_{i,j}
+
         return DeviceEstimationResult(
             device_id=device_id,
-            rho=rho_est,
-            beta=beta_est,
-            loss_value=local_loss,
-            gradient_norm=gradient_norm,
+            edge_id=edge_id,
+            num_samples=num_samples,
+            rho=rho_ij,
+            beta=beta_ij,
+            loss_at_global=loss_global,
+            loss_at_local=loss_local,
+            grad_at_global=grad_global,
         )
-    
-    def estimate_edge_parameters(
+
+    # ---- Edge Estimation, Eq.(34)–(35) -------------------------------------
+
+    def estimate_edge(
         self,
         *,
         edge_id: str,
-        device_gradients: Dict[str, Dict[str, torch.Tensor]],
-        edge_gradient: Dict[str, torch.Tensor],
+        device_results: List[DeviceEstimationResult],
     ) -> EdgeEstimationResult:
-        """
-        Perform edge-level parameter estimation.
-        
-        This estimates δ (device-edge gradient divergence) by comparing
-        individual device gradients to the aggregated edge gradient.
-        """
-        # Use convergence module's estimation function
-        delta_est = estimate_edge_parameters(
-            device_gradients=device_gradients,
-            edge_gradient=edge_gradient,
+        if not device_results:
+            raise ValueError(f"Edge {edge_id} has no device estimation results.")
+
+        # Eq.(34) — ∇F_i(w) = Σ_j D_{i,j} · ∇F_{i,j}(w) / D_i
+        edge_grad = _weighted_grad_average(
+            (r.num_samples, r.grad_at_global) for r in device_results
         )
-        
-        # Apply smoothing if we have previous estimates
-        if edge_id in self.estimation_state.edge_delta:
-            old_delta = self.estimation_state.edge_delta[edge_id]
-            delta_est = (1 - self.config.smoothing_factor) * old_delta + self.config.smoothing_factor * delta_est
-        
-        delta_est = max(self.config.min_delta, delta_est)
-        
-        # Compute average divergence for diagnostics
-        avg_divergence = 0.0
-        if device_gradients:
-            for device_grad in device_gradients.values():
-                divergence = 0.0
-                for key in edge_gradient:
-                    diff = device_grad[key] - edge_gradient[key]
-                    divergence += torch.norm(diff).item() ** 2
-                avg_divergence += divergence ** 0.5
-            avg_divergence /= len(device_gradients)
-        
+        # Eq.(35) — δ_{i,j} = ‖∇F_{i,j}(w) − ∇F_i(w)‖
+        delta_per_device = {
+            r.device_id: _l2_norm_of_diff(r.grad_at_global, edge_grad)
+            for r in device_results
+        }
+        d_i = sum(r.num_samples for r in device_results)
+
         return EdgeEstimationResult(
             edge_id=edge_id,
-            delta=delta_est,
-            device_count=len(device_gradients),
-            avg_gradient_divergence=avg_divergence,
+            num_samples=d_i,
+            grad_at_global=edge_grad,
+            delta_per_device=delta_per_device,
+            device_results=device_results,
         )
-    
-    def estimate_cloud_parameters(
+
+    # ---- Cloud Estimation, Eq.(36)–(41) ------------------------------------
+
+    def estimate_cloud(
         self,
-        *,
-        edge_gradients: Dict[str, Dict[str, torch.Tensor]],
-        cloud_gradient: Dict[str, torch.Tensor],
-    ) -> CloudEstimationResult:
-        """
-        Perform cloud-level parameter estimation.
-        
-        This estimates Δ (edge-cloud gradient divergence) by comparing
-        individual edge gradients to the aggregated cloud gradient.
-        """
-        # Use convergence module's estimation function
-        Delta_est = estimate_cloud_parameters(
-            edge_gradients=edge_gradients,
-            cloud_gradient=cloud_gradient,
-        )
-        
-        # Apply smoothing
-        old_Delta = self.estimation_state.cloud_Delta
-        Delta_est = (1 - self.config.smoothing_factor) * old_Delta + self.config.smoothing_factor * Delta_est
-        Delta_est = max(self.config.min_Delta, Delta_est)
-        
-        # Compute average divergence for diagnostics
-        avg_divergence = 0.0
-        if edge_gradients:
-            for edge_grad in edge_gradients.values():
-                divergence = 0.0
-                for key in cloud_gradient:
-                    diff = edge_grad[key] - cloud_gradient[key]
-                    divergence += torch.norm(diff).item() ** 2
-                avg_divergence += divergence ** 0.5
-            avg_divergence /= len(edge_gradients)
-        
-        return CloudEstimationResult(
-            Delta=Delta_est,
-            edge_count=len(edge_gradients),
-            avg_gradient_divergence=avg_divergence,
-        )
-    
-    def update_estimates(
-        self,
-        *,
-        device_results: List[DeviceEstimationResult],
         edge_results: List[EdgeEstimationResult],
+    ) -> CloudEstimationResult:
+        if not edge_results:
+            raise ValueError("No edge estimation results.")
+
+        # Eq.(36) — ∇F(w) = Σ_i D_i · ∇F_i(w) / D
+        cloud_grad = _weighted_grad_average(
+            (e.num_samples, e.grad_at_global) for e in edge_results
+        )
+        # Eq.(37) — Δ_i = ‖∇F_i(w) − ∇F(w)‖
+        Delta_per_edge = {
+            e.edge_id: _l2_norm_of_diff(e.grad_at_global, cloud_grad)
+            for e in edge_results
+        }
+        d_total = sum(e.num_samples for e in edge_results)
+
+        # Eq.(38) — Δ = Σ_i D_i Δ_i / D
+        Delta_global = sum(e.num_samples * Delta_per_edge[e.edge_id] for e in edge_results) / d_total
+
+        # Eq.(39)-(41) — δ, ρ, β as Σ_i Σ_j D_{i,j} · {δ_{i,j}, ρ_{i,j}, β_{i,j}} / D
+        delta_global = 0.0
+        rho_global = 0.0
+        beta_global = 0.0
+        for e in edge_results:
+            for d in e.device_results:
+                w = d.num_samples / d_total
+                delta_global += w * e.delta_per_device[d.device_id]
+                rho_global += w * d.rho
+                beta_global += w * d.beta
+
+        return CloudEstimationResult(
+            grad_at_global=cloud_grad,
+            Delta_per_edge=Delta_per_edge,
+            rho=rho_global,
+            beta=beta_global,
+            delta=delta_global,
+            Delta=Delta_global,
+            total_samples=d_total,
+        )
+
+    # ---- Convenience -------------------------------------------------------
+
+    def to_convergence_parameters(
+        self,
         cloud_result: CloudEstimationResult,
+        *,
+        eta: float,
+        devices_per_edge: int = 1,
     ) -> ConvergenceParameters:
-        """
-        Update the global estimation state and return current convergence parameters.
-        
-        Args:
-            device_results: Device estimation results
-            edge_results: Edge estimation results  
-            cloud_result: Cloud estimation result
-            
-        Returns:
-            ConvergenceParameters for use in AHFLP optimization
-        """
-        # Convert results to format expected by update_estimation_state
-        device_estimates = {
-            result.device_id: (result.rho, result.beta) 
-            for result in device_results
-        }
-        edge_estimates = {
-            result.edge_id: result.delta
-            for result in edge_results
-        }
-        
-        # Update state
-        self.estimation_state = update_estimation_state(
-            self.estimation_state,
-            device_estimates=device_estimates,
-            edge_estimates=edge_estimates,
-            cloud_estimate=cloud_result.Delta,
-        )
-        
-        # Return parameters for convergence analysis
-        # Use average devices per edge (assuming uniform distribution)
-        avg_devices_per_edge = len(device_estimates) // max(len(edge_estimates), 1)
-        
+        """Pack the four global aggregates plus the current η into a P1 input."""
         return ConvergenceParameters(
-            rho=self.estimation_state.global_rho,
-            beta=self.estimation_state.global_beta,
-            delta=self.estimation_state.global_delta,
-            Delta=self.estimation_state.global_Delta,
-            eta=0.001,  # Will be set by learning rate schedule
-            devices_per_edge=max(1, avg_devices_per_edge),
-        )
-    
-    def get_current_parameters(self, eta: float = 0.001) -> ConvergenceParameters:
-        """Get current convergence parameters without updating."""
-        # Estimate devices per edge
-        device_count = len(self.estimation_state.device_rho)
-        edge_count = len(self.estimation_state.edge_delta) or 1
-        devices_per_edge = max(1, device_count // edge_count)
-        
-        return ConvergenceParameters(
-            rho=self.estimation_state.global_rho,
-            beta=self.estimation_state.global_beta,
-            delta=self.estimation_state.global_delta,
-            Delta=self.estimation_state.global_Delta,
+            rho=cloud_result.rho,
+            beta=cloud_result.beta,
+            delta=cloud_result.delta,
+            Delta=cloud_result.Delta,
             eta=eta,
             devices_per_edge=devices_per_edge,
         )
-    
-    def _compute_gradients(
-        self,
-        model: nn.Module,
-        data_loader: DataLoader,
-        criterion: nn.Module,
-        device: str,
-    ) -> Dict[str, torch.Tensor]:
-        """Compute gradients for parameter estimation."""
-        model.train()
-        model.zero_grad()
-        
-        total_loss = 0.0
-        total_samples = 0
-        
-        for inputs, targets in data_loader:
-            inputs = inputs.to(device)
-            targets = targets.to(device)
-            
-            outputs = model(inputs)
-            loss = criterion(outputs, targets)
-            
-            # Accumulate gradients
-            batch_size = inputs.size(0)
-            (loss * batch_size).backward()
-            
-            total_loss += loss.item() * batch_size
-            total_samples += batch_size
-        
-        # Extract gradients
-        gradients = {}
-        for name, param in model.named_parameters():
-            if param.grad is not None:
-                gradients[name] = param.grad.clone() / total_samples
-        
-        return gradients
-    
-    def _compute_loss(
-        self,
-        model: nn.Module,
-        data_loader: DataLoader,
-        criterion: nn.Module, 
-        device: str,
-    ) -> float:
-        """Compute average loss for parameter estimation."""
-        model.eval()
-        total_loss = 0.0
-        total_samples = 0
-        
-        with torch.no_grad():
-            for inputs, targets in data_loader:
-                inputs = inputs.to(device)
-                targets = targets.to(device)
-                
-                outputs = model(inputs)
-                loss = criterion(outputs, targets)
-                
-                batch_size = inputs.size(0)
-                total_loss += loss.item() * batch_size
-                total_samples += batch_size
-        
-        return total_loss / max(total_samples, 1)
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def _loss_and_grad(
+    model: nn.Module,
+    state: ParameterDict,
+    loader: DataLoader,
+    criterion: nn.Module,
+    device: str,
+) -> Tuple[float, ParameterDict]:
+    """Sample-weighted average loss and average gradient over the full loader."""
+    load_state_dict(model, state)
+    model.train()
+    model.zero_grad(set_to_none=True)
+
+    total_loss = 0.0
+    total_samples = 0
+    for inputs, targets in loader:
+        inputs = inputs.to(device)
+        targets = targets.to(device)
+        outputs = model(inputs)
+        loss = criterion(outputs, targets)  # batch-mean by default
+        batch_size = inputs.size(0)
+        (loss * batch_size).backward()
+        total_loss += loss.item() * batch_size
+        total_samples += batch_size
+
+    n = max(total_samples, 1)
+    grads: ParameterDict = OrderedDict()
+    for name, param in model.named_parameters():
+        if param.grad is None:
+            grads[name] = torch.zeros_like(param.detach())
+        else:
+            grads[name] = param.grad.detach().clone() / n
+    return total_loss / n, grads
+
+
+def _weighted_grad_average(items: Iterable[Tuple[int, ParameterDict]]) -> ParameterDict:
+    materialized = list(items)
+    total = sum(w for w, _ in materialized)
+    if total == 0:
+        return OrderedDict()
+    keys = list(materialized[0][1].keys())
+    out: ParameterDict = OrderedDict()
+    for k in keys:
+        acc: torch.Tensor | None = None
+        for w, g in materialized:
+            term = g[k].detach() * (float(w) / float(total))
+            acc = term if acc is None else acc + term
+        out[k] = acc  # type: ignore[assignment]
+    return out
+
+
+def _l2_norm_of_diff(a: ParameterDict, b: ParameterDict) -> float:
+    sq = 0.0
+    for k in a:
+        diff = (a[k] - b[k]).detach()
+        sq += float(torch.sum(diff * diff).item())
+    return math.sqrt(sq)

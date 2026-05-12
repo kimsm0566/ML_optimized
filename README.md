@@ -10,6 +10,12 @@ The workspace is tuned for three recurring jobs:
 - paper reading, explanation, and summarization
 - paper implementation and reproduction
 
+## Current Active Experiment
+
+- Target: Su 2025 AHFLP reproduction for `Figure 5` and `Figure 7`.
+- Out of current scope: `Figure 3` and `Table II`, unless explicitly reopened.
+- Required gate: after implementing or exporting Fig.5/Fig.7, directly compare the generated figures with the paper's Fig.5/Fig.7.
+
 ## Harness Principles
 
 - keep `AGENTS.md` short and stable

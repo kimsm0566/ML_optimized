@@ -1,461 +1,475 @@
 """
-Hierarchical FL engine with full AHFLP implementation.
+HFLEngine — Algorithm 1 driver for uniform (l1, l2) modes.
 
-This integrates all the paper-based components:
-- Convergence analysis and P1 optimization
-- Convex resource allocation (P1-RA)  
-- Device/Edge/Cloud parameter estimation
-- AHFLP controller with proper formulas
+Modes:
+  AHFLP   adaptive (l1, l2) + P1-RA convex resource allocation  (paper proposal)
+  O&R     adaptive (l1, l2) + random  allocation                (Section VI.B)
+  F&O     fixed l1 = l2 = 10        + P1-RA                     (Section VI.B)
+  F&R     fixed l1 = l2 = 10        + random  allocation        (Section VI.B)
+
+RAF (weak-sync, per-device l1) lives in a separate engine module added
+in Step 7b of the rebuild.
+
+Per-interval flow honours Algorithm 1 in spirit and detail:
+
+  1. resource allocation (P1-RA or random)            line 4 in Algorithm 1
+  2. check feasibility against remaining T^r, E^r     lines 6-12
+  3. l2 - 1 edge rounds, each with l1 local epochs    lines 19-27
+       — each round broadcasts edge agg back to devices
+  4. final edge round                                 line 28
+       — DOES NOT overwrite w_{i,j} with w_i; needed by Device Estimation
+  5. Device / Edge / Cloud Estimation                 lines 33-40
+       — only for adaptive modes (AHFLP, O&R)
+  6. cloud aggregation                                line 39
+  7. evaluate global model on test loader
+  8. controller picks next (l1, l2)                   line 44
+       — only for adaptive modes
+  9. broadcast new global w to devices and edges      line 41
+ 10. apply η decay (Section VI.A: ×0.995 per cloud interval)
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Dict, List, Optional
+import math
+import random
+from dataclasses import dataclass, field
+from typing import Callable, Dict, List, Optional
 
 import torch
 from torch import nn
 from torch.utils.data import DataLoader
 
 from src.controllers.adaptive import AHFLPController
-from src.controllers.base import Controller
-from src.hfl.estimation import EstimationConfig, ParameterEstimator
-from src.hfl.parameters import average_state_dicts, clone_state_dict, load_state_dict
+from src.controllers.fixed_schedule import FixedScheduleController
+from src.hfl.estimation import (
+    DeviceEstimationResult,
+    EdgeEstimationResult,
+    EstimationConfig,
+    ParameterEstimator,
+)
+from src.hfl.parameters import (
+    ParameterDict,
+    clone_state_dict,
+    deepcopy_state,
+    load_state_dict,
+    weighted_average_state_dicts,
+)
 from src.hfl.training import TrainConfig, evaluate_model, train_local_model
 from src.metrics.records import IntervalRecord
-from src.resources.allocation import (
-    DeviceResources,
-    EdgeResources,
+from src.resources.allocation import P1RAResult, random_allocation, solve_p1_ra
+from src.resources.model import (
+    ChannelSpec,
+    DeviceSpec,
+    EdgeSpec,
     ResourceAllocation,
-    SystemParameters,
-    create_device_resources_from_params,
-    solve_edge_resource_allocation,
+    cloud_interval_time_s,
+    device_interval_energy_j,
+    edge_interval_time_s,
 )
 
 
-@dataclass
-class HierarchicalFLConfig:
-    """Configuration for hierarchical FL with AHFLP."""
-    # System topology
-    total_edges: int
-    total_devices: int
-    
-    # Learning configuration  
-    train_config: TrainConfig
-    
-    # Resource budgets
-    total_time_budget_s: float
-    total_energy_budget_j: float
-    
-    # Controller parameters
-    phi: float
-    data_distribution: str
-    
-    # Estimation configuration
-    estimation_config: EstimationConfig
-    
-    # System parameters
-    system_params: SystemParameters
+# ---------------------------------------------------------------------------
+# Topology containers
+# ---------------------------------------------------------------------------
 
 
 @dataclass
-class DeviceState:
-    """State for a device in hierarchical FL."""
-    device_id: str
-    edge_id: str
-    model_state: Dict[str, torch.Tensor]
+class DeviceContext:
+    spec: DeviceSpec
     data_loader: DataLoader
-    resources: DeviceResources
-    allocation: Optional[ResourceAllocation] = None
 
 
 @dataclass
-class EdgeState:
-    """State for an edge server in hierarchical FL."""
-    edge_id: str
-    model_state: Dict[str, torch.Tensor]
-    devices: List[DeviceState]
-    resources: EdgeResources
+class EdgeContext:
+    spec: EdgeSpec
+    devices: List[DeviceContext]
 
 
 @dataclass
-class CloudState:
-    """State for the cloud server in hierarchical FL."""
-    model_state: Dict[str, torch.Tensor]
-    edges: List[EdgeState]
+class CloudContext:
+    edges: List[EdgeContext]
+
+    def all_devices(self) -> List[DeviceContext]:
+        return [d for e in self.edges for d in e.devices]
 
 
-class HierarchicalFLEngine:
-    """
-    Full hierarchical FL engine implementing AHFLP from the paper.
-    
-    This combines:
-    - Device/Edge/Cloud parameter estimation
-    - P1 convergence bound optimization  
-    - P1-RA convex resource allocation
-    - AHFLP adaptive scheduling
-    """
-    
-    def __init__(self, config: HierarchicalFLConfig):
-        self.config = config
-        
-        # Initialize parameter estimator
-        self.estimator = ParameterEstimator(config.estimation_config)
-        
-        # Initialize AHFLP controller
-        self.controller = AHFLPController(
-            phi=config.phi,
-            initial_time_budget_s=config.total_time_budget_s,
-            initial_energy_budget_j=config.total_energy_budget_j,
-            data_distribution=config.data_distribution,
-        )
-        
-        # State tracking
-        self.cloud_state: Optional[CloudState] = None
-        self.current_local_round = 0
-        self.records: List[IntervalRecord] = []
-        
-    def initialize(
+# ---------------------------------------------------------------------------
+# Mode dispatch helpers
+# ---------------------------------------------------------------------------
+
+_ADAPTIVE_MODES = {"AHFLP", "O&R"}
+_FIXED_MODES = {"F&O", "F&R"}
+_P1RA_MODES = {"AHFLP", "F&O"}
+_RANDOM_MODES = {"O&R", "F&R"}
+
+
+# ---------------------------------------------------------------------------
+# Engine
+# ---------------------------------------------------------------------------
+
+
+class HFLEngine:
+    """Algorithm 1 driver for uniform (l1, l2) modes."""
+
+    def __init__(
         self,
         *,
-        model: nn.Module,
-        device_loaders: Dict[str, DataLoader],
-        device_to_edge_mapping: Dict[str, str],
-    ) -> None:
-        """Initialize the hierarchical FL system."""
-        # Create initial global model state
-        global_state = clone_state_dict(model)
-        
-        # Initialize device states
-        devices_by_edge: Dict[str, List[DeviceState]] = {}
-        
-        for device_id, data_loader in device_loaders.items():
-            edge_id = device_to_edge_mapping[device_id]
-            
-            # Create device resources
-            device_resources = create_device_resources_from_params(
-                device_id=device_id,
-                system_table={
-                    "model_family": self.config.train_config.model_family,
-                },
-            )
-            
-            device_state = DeviceState(
-                device_id=device_id,
-                edge_id=edge_id,
-                model_state=clone_state_dict(model),
-                data_loader=data_loader,
-                resources=device_resources,
-            )
-            
-            if edge_id not in devices_by_edge:
-                devices_by_edge[edge_id] = []
-            devices_by_edge[edge_id].append(device_state)
-        
-        # Initialize edge states
-        edges = []
-        for edge_id, edge_devices in devices_by_edge.items():
-            edge_resources = EdgeResources(
-                edge_id=edge_id,
-                total_bandwidth_mhz=60.0,  # From Table I: B_i = 60 MHz
-                backhaul_rate_mbps=0.75,  # From Table I: r_i = [0.5, 1] Mbps
-                devices=[d.resources for d in edge_devices],
-            )
-            
-            edge_state = EdgeState(
-                edge_id=edge_id,
-                model_state=clone_state_dict(model),
-                devices=edge_devices,
-                resources=edge_resources,
-            )
-            edges.append(edge_state)
-        
-        # Initialize cloud state
-        self.cloud_state = CloudState(
-            model_state=global_state,
-            edges=edges,
-        )
-    
-    def run_local_round(
-        self,
-        *,
-        model: nn.Module,
-        criterion: nn.Module,
+        mode: str,
+        model_family: str,                       # SVM | CNN-MNIST | CNN-CIFAR — picks loss
+        cloud: CloudContext,
+        channel: ChannelSpec,
+        model_factory: Callable[[], nn.Module],
         device: str,
+        loss_fn_factory: Callable[[], nn.Module],
+        learning_rate: float,
+        learning_rate_decay: float,
+        initial_time_budget_s: float,
+        initial_energy_budget_j: Dict[str, float],
+        test_loader: DataLoader,
+        # AHFLP / O&R only
+        phi: float = 1.0,
+        gamma: float = 2.0,
+        l1_max: int = 10,
+        l2_max: int = 10,
+        # F&O / F&R only
+        fixed_l1: int = 10,
+        fixed_l2: int = 10,
+        # Resource-allocation policy
+        lambda_time: float = 0.5,
+        rng: Optional[random.Random] = None,
+        # Estimation knobs
+        estimation_config: Optional[EstimationConfig] = None,
     ) -> None:
-        """Execute one local round of training."""
-        if self.cloud_state is None:
-            raise RuntimeError("Must call initialize() first")
-        
-        self.current_local_round += 1
-        decision = self.controller.decide(self.current_local_round)
-        
-        # Step 1: Local training on all devices
-        all_devices = []
-        for edge in self.cloud_state.edges:
-            all_devices.extend(edge.devices)
-        
-        for device_state in all_devices:
-            # Train local model
-            new_state = train_local_model(
-                model=model,
-                initial_state=device_state.model_state,
-                train_loader=device_state.data_loader,
-                config=self.config.train_config,
+        if mode not in _ADAPTIVE_MODES | _FIXED_MODES:
+            raise ValueError(f"unsupported mode {mode!r}; expected one of {_ADAPTIVE_MODES | _FIXED_MODES}")
+
+        self.mode = mode
+        self.cloud = cloud
+        self.channel = channel
+        self.device = device
+        self.lambda_time = lambda_time
+        self.rng = rng or random.Random()
+
+        # Model and loss live as templates; we materialise them once and
+        # reuse parameter buffers across load_state_dict calls.
+        self.model = model_factory().to(device)
+        self.criterion = loss_fn_factory().to(device)
+        self.test_loader = test_loader
+
+        self._lr = learning_rate
+        self._lr_decay = learning_rate_decay
+        self._model_family = model_family
+
+        self._adaptive = mode in _ADAPTIVE_MODES
+        if self._adaptive:
+            self.controller = AHFLPController(
+                phi=phi,
+                initial_time_budget_s=initial_time_budget_s,
+                initial_energy_budget_j=initial_energy_budget_j,
+                gamma=gamma,
+                l1_max=l1_max,
+                l2_max=l2_max,
             )
-            device_state.model_state = new_state
-        
-        # Step 2: Edge aggregation (if needed)
-        if decision.edge_aggregate:
-            self._perform_edge_aggregation()
-        
-        # Step 3: Cloud aggregation (if needed)  
-        if decision.cloud_aggregate:
-            self._perform_cloud_aggregation(model, criterion, device)
-            
-    def _perform_edge_aggregation(self) -> None:
-        """Perform edge-level aggregation."""
-        for edge in self.cloud_state.edges:
-            # Aggregate device models within this edge
-            device_states = [d.model_state for d in edge.devices]
-            edge.model_state = average_state_dicts(device_states)
-            
-            # Update device models with edge aggregate
-            for device_state in edge.devices:
-                device_state.model_state = edge.model_state
-    
-    def _perform_cloud_aggregation(
-        self,
-        model: nn.Module,
-        criterion: nn.Module, 
-        device: str,
-    ) -> None:
-        """Perform cloud-level aggregation with full AHFLP procedure."""
-        # Step 1: Aggregate edge models
-        edge_states = [e.model_state for e in self.cloud_state.edges]
-        self.cloud_state.model_state = average_state_dicts(edge_states)
-        
-        # Step 2: Update all edge and device models
-        for edge in self.cloud_state.edges:
-            edge.model_state = self.cloud_state.model_state
-            for device_state in edge.devices:
-                device_state.model_state = self.cloud_state.model_state
-        
-        # Step 3: Parameter estimation (full AHFLP procedure)
-        self._perform_parameter_estimation(model, criterion, device)
-        
-        # Step 4: Resource allocation optimization (P1-RA)
-        self._perform_resource_allocation()
-        
-        # Step 5: Record interval metrics
-        self._record_interval_metrics(model, criterion, device)
-        
-        # Step 6: Update AHFLP controller
-        total_time, total_energy = self._compute_total_resource_usage()
-        self.controller.update_interval(
-            total_time_s=total_time,
-            total_energy_j=total_energy,
-        )
-    
-    def _perform_parameter_estimation(
-        self,
-        model: nn.Module,
-        criterion: nn.Module,
-        device: str,
-    ) -> None:
-        """Perform Device/Edge/Cloud parameter estimation."""
-        device_results = []
-        edge_results = []
-        
-        # Device estimation
-        for edge in self.cloud_state.edges:
-            for device_state in edge.devices:
-                result = self.estimator.estimate_device_parameters(
-                    device_id=device_state.device_id,
-                    model=model,
-                    global_state=self.cloud_state.model_state,
-                    local_state=device_state.model_state,
-                    data_loader=device_state.data_loader,
-                    criterion=criterion,
-                    device=device,
+        else:
+            self.controller = FixedScheduleController(
+                l1=fixed_l1,
+                l2=fixed_l2,
+                initial_time_budget_s=initial_time_budget_s,
+                initial_energy_budget_j=initial_energy_budget_j,
+            )
+
+        self.estimator = ParameterEstimator(estimation_config)
+
+        # State: cloud / edge / device parameter dicts
+        self.cloud_state: ParameterDict = clone_state_dict(self.model)
+        self.edge_states: Dict[str, ParameterDict] = {
+            e.spec.edge_id: deepcopy_state(self.cloud_state) for e in cloud.edges
+        }
+        self.device_states: Dict[str, ParameterDict] = {
+            d.spec.device_id: deepcopy_state(self.cloud_state)
+            for e in cloud.edges
+            for d in e.devices
+        }
+
+    # ----- public entry --------------------------------------------------
+
+    def run(self, *, max_intervals: Optional[int] = None) -> List[IntervalRecord]:
+        records: List[IntervalRecord] = []
+        eta = self._lr
+
+        while not self.controller.is_exhausted():
+            if max_intervals is not None and len(records) >= max_intervals:
+                break
+
+            l1, l2 = self.controller.l1, self.controller.l2
+
+            # Step 1: resource allocation (and feasibility check)
+            try:
+                allocations, edge_times, device_energies, p1ra_obj, p1ra_status = self._allocate(l1, l2)
+            except RuntimeError as exc:
+                # Algorithm 1 lines 6-12: stop learning if budget can't be met.
+                self._stop_reason = str(exc)
+                break
+
+            cloud_time = max(edge_times.values())
+
+            # Step 2: snapshot global w^{q-1} for Device Estimation
+            global_at_start = deepcopy_state(self.cloud_state)
+
+            # Step 3: l2 - 1 full edge rounds (broadcast back), then a final
+            #          local-training round whose local states are preserved
+            #          for Device Estimation.
+            for _ in range(max(0, l2 - 1)):
+                self._train_local_round(l1, eta)
+                self._edge_aggregate(broadcast_back=True)
+            self._train_local_round(l1, eta)   # final local training, no broadcast yet
+
+            # Step 4: Estimation (adaptive modes only)
+            convergence_params = None
+            if self._adaptive:
+                convergence_params = self._run_estimation(
+                    global_at_start=global_at_start,
+                    eta=eta,
                 )
-                device_results.append(result)
-        
-        # Edge estimation  
-        for edge in self.cloud_state.edges:
-            # Compute device gradients for this edge
-            device_gradients = {}
-            for device_state in edge.devices:
-                load_state_dict(model, device_state.model_state)
-                gradients = self._compute_gradients(model, device_state.data_loader, criterion, device)
-                device_gradients[device_state.device_id] = gradients
-            
-            # Compute edge gradient
-            load_state_dict(model, edge.model_state)
-            edge_gradient = self._compute_average_gradients(model, edge.devices, criterion, device)
-            
-            result = self.estimator.estimate_edge_parameters(
-                edge_id=edge.edge_id,
-                device_gradients=device_gradients,
-                edge_gradient=edge_gradient,
+
+            # Step 5: final edge aggregation (do NOT broadcast back to devices)
+            self._edge_aggregate(broadcast_back=False)
+
+            # Step 6: cloud aggregation
+            self._cloud_aggregate()
+
+            # Step 7: evaluation on global test set
+            test_loss, test_acc = self._evaluate()
+
+            # Step 8: bookkeeping
+            self.controller.consume_interval_resources(
+                cloud_interval_time_s=cloud_time,
+                device_energies_j=device_energies,
             )
-            edge_results.append(result)
-        
-        # Cloud estimation
-        edge_gradients = {}
-        for edge in self.cloud_state.edges:
-            load_state_dict(model, edge.model_state)
-            gradients = self._compute_average_gradients(model, edge.devices, criterion, device)
-            edge_gradients[edge.edge_id] = gradients
-        
-        load_state_dict(model, self.cloud_state.model_state)
-        cloud_gradient = self._compute_global_gradients(model, criterion, device)
-        
-        cloud_result = self.estimator.estimate_cloud_parameters(
-            edge_gradients=edge_gradients,
-            cloud_gradient=cloud_gradient,
-        )
-        
-        # Update estimation state and controller
-        convergence_params = self.estimator.update_estimates(
-            device_results=device_results,
-            edge_results=edge_results,
-            cloud_result=cloud_result,
-        )
-        
-        # Update learning rate in convergence parameters
-        convergence_params.eta = self.config.train_config.learning_rate
-        
-        self.controller.update_convergence_parameters(convergence_params)
-    
-    def _perform_resource_allocation(self) -> None:
-        """Perform convex resource allocation (P1-RA) for each edge."""
-        current_decision = self.controller.decide(self.current_local_round)
-        
-        for edge in self.cloud_state.edges:
-            # Solve P1-RA for this edge
-            allocations = solve_edge_resource_allocation(
-                edge=edge.resources,
-                system_params=self.config.system_params,
-                time_weight=0.5,  # λ_i^T from paper
-                l1=current_decision.l1,
-                l2=current_decision.l2,
+
+            # Step 9: pick next (l1, l2) for adaptive modes
+            if self._adaptive:
+                assert convergence_params is not None
+                next_l1, next_l2, _bounds = self.controller.select_next_schedule(
+                    params=convergence_params,
+                    device_specs=[d.spec for d in self.cloud.all_devices()],
+                    edges={e.spec.edge_id: e.spec for e in self.cloud.edges},
+                    latest_allocations=allocations,
+                    channel=self.channel,
+                )
+            else:
+                next_l1, next_l2 = self.controller.l1, self.controller.l2
+
+            # Step 10: broadcast new global w to devices and edges for next round
+            self._broadcast_global()
+
+            # Step 11: record + LR decay
+            records.append(
+                IntervalRecord(
+                    cloud_interval=self.controller.cloud_interval,
+                    l1=l1,
+                    l2=l2,
+                    interval_time_s=cloud_time,
+                    interval_energy_total_j=float(sum(device_energies.values())),
+                    interval_energy_per_device_j=dict(device_energies),
+                    test_loss=test_loss,
+                    test_accuracy=test_acc,
+                    learning_rate=eta,
+                    rho=convergence_params.rho if convergence_params else float("nan"),
+                    beta=convergence_params.beta if convergence_params else float("nan"),
+                    delta=convergence_params.delta if convergence_params else float("nan"),
+                    Delta=convergence_params.Delta if convergence_params else float("nan"),
+                    next_l1=next_l1,
+                    next_l2=next_l2,
+                    resource_policy=("p1ra" if self.mode in _P1RA_MODES else "random"),
+                    p1ra_objective=p1ra_obj,
+                    p1ra_solver_status=p1ra_status,
+                )
             )
-            
-            # Update device allocations
-            allocation_by_id = {a.device_id: a for a in allocations}
-            for device_state in edge.devices:
-                if device_state.device_id in allocation_by_id:
-                    device_state.allocation = allocation_by_id[device_state.device_id]
-    
-    def _record_interval_metrics(
-        self,
-        model: nn.Module,
-        criterion: nn.Module,
-        device: str,
-    ) -> None:
-        """Record metrics for the current cloud interval."""
-        # Evaluate current global model
-        # Note: This would need a test loader - simplified for now
-        current_decision = self.controller.decide(self.current_local_round)
-        total_time, total_energy = self._compute_total_resource_usage()
-        
-        # Create interval record
-        record = IntervalRecord(
-            cloud_interval=self.controller.current_cloud_interval,
-            local_round=self.current_local_round,
-            l1=current_decision.l1,
-            l2=current_decision.l2,
-            loss=0.0,  # Would compute with test set
-            accuracy=0.0,  # Would compute with test set
-            total_time_s=total_time,
-            total_energy_j=total_energy,
-            aggregated_edges=len(self.cloud_state.edges),
-            aggregated_devices=sum(len(e.devices) for e in self.cloud_state.edges),
+
+            eta *= self._lr_decay
+
+        return records
+
+    # ----- allocation ----------------------------------------------------
+
+    def _allocate(
+        self, l1: int, l2: int
+    ) -> tuple[
+        Dict[str, ResourceAllocation],
+        Dict[str, float],
+        Dict[str, float],
+        Optional[float],
+        Optional[str],
+    ]:
+        """Returns (allocations, edge_times, device_energies, p1ra_objective, p1ra_status)."""
+        allocations: Dict[str, ResourceAllocation] = {}
+        edge_times: Dict[str, float] = {}
+        device_energies: Dict[str, float] = {}
+        p1ra_obj: Optional[float] = None
+        p1ra_status: Optional[str] = None
+
+        for edge_ctx in self.cloud.edges:
+            edge_specs = [d.spec for d in edge_ctx.devices]
+            if self.mode in _P1RA_MODES:
+                result: P1RAResult = solve_p1_ra(
+                    edge=edge_ctx.spec,
+                    devices=edge_specs,
+                    channel=self.channel,
+                    remaining_time_s=self.controller.remaining_time_s,
+                    remaining_energy_j={
+                        d.spec.device_id: self.controller.remaining_energy_j[d.spec.device_id]
+                        for d in edge_ctx.devices
+                    },
+                    lambda_time=self.lambda_time,
+                    l1=l1,
+                    l2=l2,
+                )
+                for alloc in result.allocations:
+                    allocations[alloc.device_id] = alloc
+                edge_times[edge_ctx.spec.edge_id] = result.edge_time_s
+                device_energies.update(result.device_energies_j)
+                # Aggregate diagnostics across edges (sum of per-edge objectives)
+                p1ra_obj = (p1ra_obj or 0.0) + result.objective_value
+                p1ra_status = result.solver_status
+            else:
+                # Random allocation, then compute T_i and E_{i,j} from the system model.
+                raw = random_allocation(edge=edge_ctx.spec, devices=edge_specs, rng=self.rng)
+                for alloc in raw:
+                    allocations[alloc.device_id] = alloc
+                t_i = edge_interval_time_s(
+                    edge_ctx.spec,
+                    [(d.spec, allocations[d.spec.device_id]) for d in edge_ctx.devices],
+                    self.channel,
+                    l1=l1,
+                    l2=l2,
+                )
+                edge_times[edge_ctx.spec.edge_id] = t_i
+                for d in edge_ctx.devices:
+                    e_ij = device_interval_energy_j(
+                        d.spec,
+                        allocations[d.spec.device_id],
+                        self.channel,
+                        l1=l1,
+                        l2=l2,
+                    )
+                    device_energies[d.spec.device_id] = e_ij
+
+        # Feasibility check (random modes — P1-RA enforced these as constraints)
+        if self.mode in _RANDOM_MODES:
+            t = max(edge_times.values())
+            if t > self.controller.remaining_time_s:
+                raise RuntimeError(
+                    f"random allocation infeasible: T={t:.1f}s > T^r={self.controller.remaining_time_s:.1f}s"
+                )
+            for dev_id, e in device_energies.items():
+                if e > self.controller.remaining_energy_j[dev_id]:
+                    raise RuntimeError(
+                        f"random allocation infeasible: device {dev_id} E={e:.2f}J > E^r={self.controller.remaining_energy_j[dev_id]:.2f}J"
+                    )
+
+        return allocations, edge_times, device_energies, p1ra_obj, p1ra_status
+
+    # ----- training and aggregation -------------------------------------
+
+    def _train_local_round(self, l1: int, lr: float) -> None:
+        """All devices run l1 local epochs in parallel, starting from current device state."""
+        # train_local_model expects model to be loaded with initial_state inside;
+        # it returns the new state. We reuse the SAME nn.Module across devices.
+        cfg = TrainConfig(
+            architecture_name="",          # unused — model already materialised
+            learning_rate=lr,
+            device=self.device,
+            local_epochs=l1,
+            model_family=self._model_family,
         )
-        
-        self.records.append(record)
-    
-    def _compute_total_resource_usage(self) -> tuple[float, float]:
-        """Compute total time and energy usage across all devices."""
-        total_time = 0.0
-        total_energy = 0.0
-        
-        for edge in self.cloud_state.edges:
-            for device_state in edge.devices:
-                if device_state.allocation:
-                    total_time += device_state.allocation.total_time_s
-                    total_energy += device_state.allocation.energy_j
-        
-        return total_time, total_energy
-    
-    def _compute_gradients(
-        self,
-        model: nn.Module,
-        data_loader: DataLoader,
-        criterion: nn.Module,
-        device: str,
-    ) -> Dict[str, torch.Tensor]:
-        """Compute gradients for a single data loader."""
-        model.train()
-        model.zero_grad()
-        
+        for ctx in self.cloud.all_devices():
+            new_state = train_local_model(
+                model=self.model,
+                initial_state=self.device_states[ctx.spec.device_id],
+                train_loader=ctx.data_loader,
+                config=cfg,
+            )
+            self.device_states[ctx.spec.device_id] = new_state
+
+    def _edge_aggregate(self, *, broadcast_back: bool) -> None:
+        """[Eq.2 weighted FedAvg] per edge; optionally broadcast result to devices."""
+        for edge_ctx in self.cloud.edges:
+            states = [self.device_states[d.spec.device_id] for d in edge_ctx.devices]
+            weights = [float(d.spec.num_samples) for d in edge_ctx.devices]
+            edge_state = weighted_average_state_dicts(states, weights)
+            self.edge_states[edge_ctx.spec.edge_id] = edge_state
+            if broadcast_back:
+                for d in edge_ctx.devices:
+                    self.device_states[d.spec.device_id] = deepcopy_state(edge_state)
+
+    def _cloud_aggregate(self) -> None:
+        """[Eq.3 weighted FedAvg] over edges, weighted by D_i."""
+        states = [self.edge_states[e.spec.edge_id] for e in self.cloud.edges]
+        weights = [float(sum(d.spec.num_samples for d in e.devices)) for e in self.cloud.edges]
+        self.cloud_state = weighted_average_state_dicts(states, weights)
+
+    def _broadcast_global(self) -> None:
+        """Push the new cloud_state down to all edges and devices for the next interval."""
+        for e in self.cloud.edges:
+            self.edge_states[e.spec.edge_id] = deepcopy_state(self.cloud_state)
+            for d in e.devices:
+                self.device_states[d.spec.device_id] = deepcopy_state(self.cloud_state)
+
+    # ----- estimation ----------------------------------------------------
+
+    def _run_estimation(self, *, global_at_start: ParameterDict, eta: float):
+        """Algorithm 1 lines 33-40 — Device → Edge → Cloud Estimation."""
+        device_results_by_edge: Dict[str, List[DeviceEstimationResult]] = {}
+
+        for edge_ctx in self.cloud.edges:
+            results: List[DeviceEstimationResult] = []
+            for d in edge_ctx.devices:
+                r = self.estimator.estimate_device(
+                    device_id=d.spec.device_id,
+                    edge_id=d.spec.edge_id,
+                    model=self.model,
+                    global_state=global_at_start,
+                    local_state=self.device_states[d.spec.device_id],
+                    data_loader=d.data_loader,
+                    criterion=self.criterion,
+                    device=self.device,
+                )
+                results.append(r)
+            device_results_by_edge[edge_ctx.spec.edge_id] = results
+
+        edge_results: List[EdgeEstimationResult] = []
+        for edge_ctx in self.cloud.edges:
+            er = self.estimator.estimate_edge(
+                edge_id=edge_ctx.spec.edge_id,
+                device_results=device_results_by_edge[edge_ctx.spec.edge_id],
+            )
+            edge_results.append(er)
+
+        cloud_result = self.estimator.estimate_cloud(edge_results)
+
+        return self.estimator.to_convergence_parameters(
+            cloud_result,
+            eta=eta,
+            devices_per_edge=max(1, len(self.cloud.all_devices()) // max(1, len(self.cloud.edges))),
+        )
+
+    # ----- evaluation ----------------------------------------------------
+
+    def _evaluate(self) -> tuple[float, float]:
+        load_state_dict(self.model, self.cloud_state)
+        self.model.eval()
+        total_loss = 0.0
+        total_correct = 0
         total_samples = 0
-        for inputs, targets in data_loader:
-            inputs = inputs.to(device)
-            targets = targets.to(device)
-            
-            outputs = model(inputs)
-            loss = criterion(outputs, targets)
-            
-            batch_size = inputs.size(0)
-            (loss * batch_size).backward()
-            total_samples += batch_size
-        
-        # Extract gradients
-        gradients = {}
-        for name, param in model.named_parameters():
-            if param.grad is not None:
-                gradients[name] = param.grad.clone() / total_samples
-        
-        return gradients
-    
-    def _compute_average_gradients(
-        self,
-        model: nn.Module,
-        devices: List[DeviceState],
-        criterion: nn.Module,
-        device: str,
-    ) -> Dict[str, torch.Tensor]:
-        """Compute average gradients across multiple devices."""
-        if not devices:
-            return {}
-        
-        all_gradients = []
-        for device_state in devices:
-            load_state_dict(model, device_state.model_state)
-            gradients = self._compute_gradients(model, device_state.data_loader, criterion, device)
-            all_gradients.append(gradients)
-        
-        # Average the gradients
-        if not all_gradients:
-            return {}
-        
-        avg_gradients = {}
-        for key in all_gradients[0]:
-            tensors = [grads[key] for grads in all_gradients]
-            avg_gradients[key] = torch.stack(tensors).mean(dim=0)
-        
-        return avg_gradients
-    
-    def _compute_global_gradients(
-        self,
-        model: nn.Module,
-        criterion: nn.Module,
-        device: str,
-    ) -> Dict[str, torch.Tensor]:
-        """Compute global gradients across all devices."""
-        all_devices = []
-        for edge in self.cloud_state.edges:
-            all_devices.extend(edge.devices)
-        
-        return self._compute_average_gradients(model, all_devices, criterion, device)
+        with torch.no_grad():
+            for inputs, targets in self.test_loader:
+                inputs = inputs.to(self.device)
+                targets = targets.to(self.device)
+                outputs = self.model(inputs)
+                loss = self.criterion(outputs, targets)
+                bsz = targets.size(0)
+                total_loss += loss.item() * bsz
+                total_correct += (outputs.argmax(dim=1) == targets).sum().item()
+                total_samples += bsz
+        n = max(total_samples, 1)
+        return total_loss / n, total_correct / n

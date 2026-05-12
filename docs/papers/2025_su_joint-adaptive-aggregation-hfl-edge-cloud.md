@@ -24,7 +24,12 @@ Yi Su, Wenhao Fan, Qingcheng Meng, Penghui Chen, Yuan'an Liu, "Joint Adaptive Ag
 
 - `2026-04-07 KST`: 로컬 PDF 본문을 직접 읽어 이 문서를 전면 갱신했다.
 - 이제 이 문서는 `초록 기반 해설`이 아니라 `본문 기반 paper note`다.
-- 다만 supplementary PDF와 appendix-level 세부는 로컬에 없어서 일부 baseline 세부와 증명은 여전히 미확정이다.
+- `2026-05-05 KST`: 사용자가 supplementary PDF (`docs/papers/appendix.pdf`, 2 page)를 추가.
+  Appendix B (Theorem 1 증명), Appendix D (Lemma 2 증명), Appendix E (search range 정당화),
+  Appendix F (RAF 절차) 모두 source-backed로 닫혔다. 자세한 식 매핑은
+  `docs/experiments/2026-04-07_16-48_v01_joint-adaptive-hfl-edge-cloud/SOURCE_EXTRACTION.md`.
+  특히 본문 Eq.(17)의 layout 모호함은 Appendix B Eq.(52)로 다항식 형
+  `[1 + (l1/2)·l2² + l2 − 2]·H(l1, δ, η)`로 확정. 지수형이 아님.
 
 ## 읽기 전 메모
 
@@ -484,11 +489,11 @@ accuracy는
 
 둘째, `φ`는 인위적으로 정의한 control parameter다. 논문은 tuning이 어렵지 않다고 말하지만, 실제 구현에서는 모델과 데이터셋마다 민감도 조정이 필요할 수 있다. `[본문][해석]`
 
-셋째, CNN 구조는 본문이 아니라 reference `[2]`, `[38]`에 위임되어 있다. 따라서 matched reproduction을 하려면 해당 reference도 같이 확인해야 한다. `[본문][부록미확보]`
+셋째, CNN 구조는 본문이 아니라 reference `[2]`, `[38]`에 위임되어 있다. matched reproduction을 위해서는 해당 reference의 정확한 layer spec을 확인해야 한다. 현재 구현에서는 `SOURCE_EXTRACTION.md`의 cited architecture extraction을 따랐다. `[본문]`
 
-넷째, RAF baseline의 상세 heuristic은 appendix F를 봐야 정확히 맞출 수 있다. 현재 PDF 본문만으로는 baseline 구현 충실도가 제한된다. `[본문][부록미확보]`
+넷째, RAF baseline은 Appendix F가 도착하면서 완전 source-backed가 됐다 (`2026-05-05`). Step 1-4가 verbatim으로 명시돼 있다. `[부록]`
 
-다섯째, supplementary PDF를 확보하지 못했기 때문에 일부 proof detail과 appendix-level explanation은 아직 비어 있다. `[부록미확보]`
+다섯째, repeat count, seed policy, parameter initialization rule, preprocessing detail은 본문에도 supplementary에도 명시되지 않는다. 재현 시 명시적 선택 필요. `[본문][부록]`
 
 ## 구현 노트
 

@@ -4,14 +4,15 @@
 
 - 작업 id: `2026-04-07_16-48_v01_joint-adaptive-hfl-edge-cloud`
 - 초안 일시: `2026-04-07 16:48 KST`
-- 상태: 초안
+- 상태: active target narrowed to Figure 5 / Figure 7
 - 담당자: Codex
 
 ## 목표
 
 `Joint Adaptive Aggregation and Resource Allocation for Hierarchical Federated Learning Systems Based on Edge-Cloud Collaboration` 논문을 이 저장소에서 구현 가능한 형태로 착수한다.
 
-최종 재현 목표는 논문의 `Figure 3`, `Figure 5`, `Figure 7`, `Table II`를 논문 기준과 맞는 의미 체계와 실험 설정으로 재현하는 것이다.
+현재 구현 목표는 논문의 `Figure 5`와 `Figure 7`을 논문 기준과 맞는 의미 체계와 실험 설정으로 재현하는 것이다.
+`Figure 3`과 `Table II`는 source extraction에는 남기지만, 사용자가 다시 요청하기 전까지 실행/구현 범위에서 제외한다.
 
 이번 1차 목표는 위 최종 목표에 도달하기 위한 `source-backed 명세 + 부분 재현 준비용 스모크 구현`이다.
 
@@ -44,7 +45,8 @@
   - main PDF에 없는 appendix/cited-reference detail은 추정으로 잠그지 않는다.
   - Docker + GPU 환경에서만 실험 경로를 검증한다.
   - 결과 보고 시 loss 외에 time, energy, communication trace를 함께 남긴다.
-  - 최종 평가는 `Figure 3`, `Figure 5`, `Figure 7`, `Table II` 재현 충실도로 판정한다.
+  - 최종 평가는 `Figure 5`, `Figure 7` 재현 충실도로 판정한다.
+  - 구현 또는 재실행이 끝나면 항상 논문 원본 Fig.5/Fig.7과 생성된 `exports/fig5.png`, `exports/fig7.png`를 직접 대조한다.
 - 목표 충실도:
   - 부분 재현
   - 현재 단계의 검증 문구는 `implementation smoke passed` 수준까지만 목표로 한다.
@@ -86,7 +88,7 @@
 5. CPU frequency, bandwidth, time/energy accounting을 붙인다.
 6. `cloud interval`을 독립 개념으로 로그에 남기는 scheduler로 확장한다.
 7. adaptive controller interface를 추가하고, rule-based controller로 interval별 frequency와 resource allocation을 바꾸는 경로를 만든다.
-8. `Figure 3`, `Figure 5`, `Figure 7`, `Table II` 설정은 `SOURCE_EXTRACTION.md`와 `SPEC.md` 기준으로 고정한다.
+8. `Figure 5`, `Figure 7` 설정은 `SOURCE_EXTRACTION.md`와 `SPEC.md` 기준으로 고정한다.
 9. cited reference `[2]`, `[38]`와 appendix-dependent baseline detail을 회수한다.
 10. 그 전까지는 `bound-inspired proxy` 또는 `estimated loss reduction proxy`를 임시 objective로 둔다.
 11. 이후 remaining detail을 확인해 surrogate 정의, estimated parameter, subproblem 구조를 논문식으로 교체한다.
@@ -104,7 +106,8 @@
   - baseline 2: hierarchical FL + fixed resource allocation
   - ablation: adaptive aggregation only
   - full path: adaptive aggregation + adaptive resource controller
-  - 최종 타깃: `Figure 3`, `Figure 5`, `Figure 7`, `Table II`
+  - 최종 타깃: `Figure 5`, `Figure 7`
+  - 구현 후 필수 비교: 논문 PDF의 Fig.5/Fig.7과 구현 export의 panel 구조, 축, legend, 추세, 수치 scale, baseline ranking을 직접 대조한다.
 - 예상 산출물 경로:
   - `src/hfl/`
   - `src/controllers/`

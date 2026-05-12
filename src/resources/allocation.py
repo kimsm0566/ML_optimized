@@ -1,333 +1,217 @@
 """
-Convex resource allocation optimization (P1-RA) from the paper.
+Per-edge convex resource-allocation problem (P1-RA) for AHFLP.
 
-This implements the edge-level resource allocation subproblem
-that optimizes CPU frequency and bandwidth allocation given l1, l2.
+Implements Section V.A of the paper:
+
+  Eq.(24) P1-RA objective:  min  λ_i^T·T_i + Σ_j λ_{i,j}^E · E_{i,j}
+  Eq.(25) constraints:      C5: f_min ≤ f_{i,j} ≤ f_max
+                            C6: 0 ≤ b_{i,j} ≤ B_i
+                            C7: Σ_j b_{i,j} = B_i
+  Eq.(26) edge time:        T_i = T_i^comm + l2 · max_j ( l1·T_{i,j}^comp + T_{i,j}^comm )
+  Eq.(27)-(31) the convex decomposition Theorem 3 relies on
+  + per-interval feasibility from P1: T ≤ T^r,  E_{i,j} ≤ E_{i,j}^r
+
+Energy-weight rule from Section V.A text:
+
+  λ_i^T + Σ_j λ_{i,j}^E = 1
+  λ_{i,j}^E / λ_{i,j'}^E = E_{i,j'}^r / E_{i,j}^r
+
+i.e. devices with less remaining energy carry larger weight.
+
+For the random-allocation baselines (O&R, F&R, RAF — Section VI.B footnote 2),
+``random_allocation`` provides the paper's specified distribution:
+``f_{i,j}`` uniform in its feasible range, ``b_{i,j} = B_i / N_i`` (uniform).
 """
 from __future__ import annotations
 
 import math
+import random
 from dataclasses import dataclass
-from typing import Dict, List, Optional
+from typing import Dict, List
 
-import cvxpy as cp
-import numpy as np
-
-
-@dataclass(frozen=True)
-class DeviceResources:
-    """Resource parameters for a device."""
-    device_id: str
-    # CPU frequency bounds
-    f_min_ghz: float
-    f_max_ghz: float
-    # Transmission power
-    tx_power_w: float
-    # Distance to edge server
-    distance_m: float
-    # Channel gain (computed from distance)
-    channel_gain: float
-    # Remaining energy budget
-    energy_budget_j: float
-    # Computation cycles needed
-    computation_cycles_giga: float
-    # Model size to transmit
-    model_size_mb: float
-
-
-@dataclass(frozen=True)
-class EdgeResources:
-    """Resource parameters for an edge server."""
-    edge_id: str
-    # Total bandwidth available
-    total_bandwidth_mhz: float
-    # Backhaul rate to cloud
-    backhaul_rate_mbps: float
-    # Connected devices
-    devices: List[DeviceResources]
-
-
-@dataclass(frozen=True)
-class SystemParameters:
-    """System-wide parameters."""
-    # Noise power density
-    noise_power_w: float = 1e-10  # N_0
-    # Energy coefficient for computation
-    kappa: float = 1e-28  # κ
+from src.resources.model import (
+    BITS_PER_MB,
+    GIGA,
+    MEGA,
+    ChannelSpec,
+    DeviceSpec,
+    EdgeSpec,
+    ResourceAllocation,
+    backhaul_time_s,
+    channel_gain,
+)
 
 
 @dataclass
-class ResourceAllocation:
-    """Result of resource allocation optimization."""
-    device_id: str
-    # Allocated CPU frequency
-    cpu_frequency_ghz: float
-    # Allocated bandwidth  
-    bandwidth_mhz: float
-    # Resulting computation time
-    computation_time_s: float
-    # Resulting communication time
-    communication_time_s: float
-    # Total time
-    total_time_s: float
-    # Energy consumption
-    energy_j: float
+class P1RAResult:
+    """Output of one P1-RA solve at the start of a cloud interval."""
+
+    edge_id: str
+    allocations: List[ResourceAllocation]
+    edge_time_s: float                       # T_i achieved
+    device_energies_j: Dict[str, float]      # E_{i,j} achieved
+    objective_value: float
+    solver_status: str
 
 
-def compute_channel_gain(distance_m: float) -> float:
-    """Compute channel gain based on distance with path loss exponent 4."""
-    return distance_m ** (-4)
-
-
-def compute_transmission_rate(
+def compute_energy_weights(
     *,
-    bandwidth_mhz: float,
-    tx_power_w: float, 
-    channel_gain: float,
-    noise_power_w: float,
-) -> float:
+    lambda_time: float,
+    remaining_energy_j: Dict[str, float],
+) -> Dict[str, float]:
+    """λ_{i,j}^E from Section V.A text.
+
+      λ_i^T + Σ_j λ_{i,j}^E = 1
+      λ_{i,j}^E ∝ 1 / E_{i,j}^r       (smaller remaining energy → larger weight)
+
+    Returns the per-device dict.
     """
-    Compute transmission rate using Shannon capacity formula.
-    
-    r = B * log2(1 + P * h / N0)
-    """
-    snr = tx_power_w * channel_gain / noise_power_w
-    rate_mbps = bandwidth_mhz * math.log2(1 + snr)
-    return rate_mbps
+    if not 0.0 <= lambda_time <= 1.0:
+        raise ValueError(f"lambda_time must lie in [0, 1], got {lambda_time}")
+    energy_share = 1.0 - lambda_time
+    inv = {dev: 1.0 / max(rem, 1e-9) for dev, rem in remaining_energy_j.items()}
+    total = sum(inv.values())
+    return {dev: energy_share * (inv_v / total) for dev, inv_v in inv.items()}
 
 
-def solve_edge_resource_allocation(
+def solve_p1_ra(
     *,
-    edge: EdgeResources,
-    system_params: SystemParameters,
-    time_weight: float = 0.5,
+    edge: EdgeSpec,
+    devices: List[DeviceSpec],
+    channel: ChannelSpec,
+    remaining_time_s: float,
+    remaining_energy_j: Dict[str, float],
+    lambda_time: float,
     l1: int,
     l2: int,
-) -> List[ResourceAllocation]:
+    solver: str = "CLARABEL",
+) -> P1RAResult:
+    """Solve [Eq.24-31] for one EPS.
+
+    Raises ``RuntimeError`` if the solver reports infeasibility — Algorithm 1
+    lines 6-12 say the learning process must end in that case (the engine will
+    catch and stop).
     """
-    Solve the P1-RA convex optimization problem for an edge.
-    
-    This implements the resource allocation subproblem from Section V.B:
-    
-    minimize: λ_i^T * T_i + Σ_j λ_{i,j}^E * E_{i,j}
-    subject to:
-        - CPU frequency bounds: f_min <= f_{i,j} <= f_max
-        - Bandwidth constraints: Σ_j b_{i,j} <= B_i  
-        - Energy constraints: E_{i,j} <= E_{i,j}^max
-        
-    Args:
-        edge: Edge server resource parameters
-        system_params: System-wide parameters
-        time_weight: λ_i^T weight for time vs energy tradeoff
-        l1: Edge aggregation frequency
-        l2: Cloud aggregation frequency
-        
-    Returns:
-        List of resource allocations for each device
-    """
-    devices = edge.devices
-    n_devices = len(devices)
-    
-    if n_devices == 0:
-        return []
-    
-    # Create optimization variables
-    f_vars = cp.Variable(n_devices, pos=True)  # CPU frequencies
-    b_vars = cp.Variable(n_devices, pos=True)  # Bandwidth allocations
-    
-    # Objective function components
-    total_time = 0.0
-    total_energy = 0.0
-    
-    constraints = []
-    
-    for i, device in enumerate(devices):
-        # Computation time: T_comp = c * D / f
-        # For local training: D is proportional to l1 (frequency of edge aggregation)
-        comp_time = device.computation_cycles_giga * l1 / f_vars[i]
-        
-        # Communication time: T_comm = z / r
-        # where r = b * log2(1 + p*h/N0)
-        # Using log approximation: log2(1+x) ≈ log2(x) for large x
-        # This is the convex approximation needed for CVX
-        snr = device.tx_power_w * device.channel_gain / system_params.noise_power_w
-        # Use disciplined convex programming approximation
-        comm_time = 8 * device.model_size_mb / (b_vars[i] * cp.log(1 + snr) / cp.log(2))
-        
-        # Edge time (time for this device's contribution to edge interval)
-        device_time = comp_time + comm_time
-        
-        # Energy consumption: E = κ * c * D * f^2 + P * T_comm  
-        comp_energy = system_params.kappa * device.computation_cycles_giga * l1 * cp.square(f_vars[i])
-        comm_energy = device.tx_power_w * comm_time
-        device_energy = comp_energy + comm_energy
-        
-        # Energy weight inversely proportional to remaining budget
-        energy_weight = 1.0 / max(device.energy_budget_j, 1.0)
-        
-        total_time += device_time
-        total_energy += energy_weight * device_energy
-        
-        # CPU frequency bounds
-        constraints.append(f_vars[i] >= device.f_min_ghz)
-        constraints.append(f_vars[i] <= device.f_max_ghz)
-        
-        # Bandwidth bounds (must be positive)
-        constraints.append(b_vars[i] >= 0.1)  # Minimum allocation
-        
-        # Energy budget constraint
-        constraints.append(device_energy <= device.energy_budget_j)
-    
-    # Total bandwidth constraint
-    constraints.append(cp.sum(b_vars) <= edge.total_bandwidth_mhz)
-    
-    # Objective: weighted sum of time and energy
-    # λ_i^T * T_i + Σ_j λ_{i,j}^E * E_{i,j}
-    objective = cp.Minimize(time_weight * total_time + (1 - time_weight) * total_energy)
-    
-    # Solve the convex optimization problem
-    problem = cp.Problem(objective, constraints)
-    
-    try:
-        problem.solve(solver=cp.ECOS, verbose=False)
-        
-        if problem.status not in ["optimal", "optimal_inaccurate"]:
-            # Fallback to uniform allocation if optimization fails
-            return _uniform_allocation(edge, l1, l2, system_params)
-            
-    except Exception:
-        # Fallback to uniform allocation if solver fails
-        return _uniform_allocation(edge, l1, l2, system_params)
-    
-    # Extract optimal solution
-    optimal_f = f_vars.value
-    optimal_b = b_vars.value
-    
-    allocations = []
-    for i, device in enumerate(devices):
-        # Compute actual performance metrics with optimal allocation
-        f_opt = float(optimal_f[i])
-        b_opt = float(optimal_b[i])
-        
-        # Computation time
-        comp_time = device.computation_cycles_giga * l1 / f_opt
-        
-        # Communication rate and time
-        rate = compute_transmission_rate(
-            bandwidth_mhz=b_opt,
-            tx_power_w=device.tx_power_w,
-            channel_gain=device.channel_gain, 
-            noise_power_w=system_params.noise_power_w,
+    import cvxpy as cp  # heavy import; only needed for this convex solve
+
+    n = len(devices)
+    if n == 0:
+        raise ValueError(f"edge {edge.edge_id} has no devices")
+    if remaining_time_s <= 0.0:
+        raise RuntimeError(
+            f"edge {edge.edge_id}: remaining_time={remaining_time_s} ≤ 0; "
+            f"P1-RA infeasible per Algorithm 1 lines 6-12"
         )
-        comm_time = 8 * device.model_size_mb / rate  # Convert MB to Mbits
-        
-        total_time = comp_time + comm_time
-        
-        # Energy consumption
-        comp_energy = system_params.kappa * device.computation_cycles_giga * l1 * (f_opt ** 2)
-        comm_energy = device.tx_power_w * comm_time
-        total_energy = comp_energy + comm_energy
-        
-        allocations.append(ResourceAllocation(
-            device_id=device.device_id,
-            cpu_frequency_ghz=f_opt,
-            bandwidth_mhz=b_opt,
-            computation_time_s=comp_time,
-            communication_time_s=comm_time,
-            total_time_s=total_time,
-            energy_j=total_energy,
-        ))
-    
-    return allocations
+    for dev in devices:
+        if remaining_energy_j.get(dev.device_id, 0.0) <= 0.0:
+            raise RuntimeError(
+                f"device {dev.device_id}: remaining_energy ≤ 0; "
+                f"P1-RA infeasible per Algorithm 1 lines 6-12"
+            )
 
+    # Optimisation variables
+    f = cp.Variable(n, pos=True)   # f_{i,j} in GHz
+    b = cp.Variable(n, pos=True)   # b_{i,j} in MHz
 
-def _uniform_allocation(
-    edge: EdgeResources,
-    l1: int, 
-    l2: int,
-    system_params: SystemParameters,
-) -> List[ResourceAllocation]:
-    """Fallback uniform resource allocation."""
-    devices = edge.devices
-    n_devices = len(devices)
-    
-    if n_devices == 0:
-        return []
-    
-    allocations = []
-    bandwidth_per_device = edge.total_bandwidth_mhz / n_devices
-    
-    for device in devices:
-        # Use middle CPU frequency
-        f_mid = (device.f_min_ghz + device.f_max_ghz) / 2
-        
-        # Compute times and energy with uniform allocation
-        comp_time = device.computation_cycles_giga * l1 / f_mid
-        
-        rate = compute_transmission_rate(
-            bandwidth_mhz=bandwidth_per_device,
-            tx_power_w=device.tx_power_w,
-            channel_gain=device.channel_gain,
-            noise_power_w=system_params.noise_power_w,
-        )
-        comm_time = 8 * device.model_size_mb / rate
-        
-        total_time = comp_time + comm_time
-        
-        comp_energy = system_params.kappa * device.computation_cycles_giga * l1 * (f_mid ** 2)
-        comm_energy = device.tx_power_w * comm_time
-        total_energy = comp_energy + comm_energy
-        
-        allocations.append(ResourceAllocation(
-            device_id=device.device_id,
-            cpu_frequency_ghz=f_mid,
-            bandwidth_mhz=bandwidth_per_device,
-            computation_time_s=comp_time,
-            communication_time_s=comm_time,
-            total_time_s=total_time,
-            energy_j=total_energy,
-        ))
-    
-    return allocations
+    # log2(1 + p·h/N0) is constant per device given physical specs (Eq.7).
+    log_factors = []
+    for d in devices:
+        h = channel_gain(d.distance_m)
+        snr = d.tx_power_w * h / channel.noise_power_w
+        log_factors.append(math.log2(1.0 + snr))
 
+    # Per-device convex expressions in cvxpy
+    z_bits = [d.model_size_mb * BITS_PER_MB for d in devices]
+    # T_comp = c·D / f                                  [Eq.5]   convex via inv_pos
+    t_comp = [d.cycles_per_sample_g * d.num_samples * cp.inv_pos(f[i]) for i, d in enumerate(devices)]
+    # T_comm = z / (b·MEGA · log2(1+SNR))               [Eq.7-8] convex via inv_pos
+    t_comm = [z_bits[i] / (MEGA * log_factors[i]) * cp.inv_pos(b[i]) for i in range(n)]
+    # E_comp = κ·c·D·f²·1e27                            [Eq.6]   convex via square
+    e_comp = [
+        d.kappa * d.cycles_per_sample_g * d.num_samples * (GIGA ** 3) * cp.square(f[i])
+        for i, d in enumerate(devices)
+    ]
+    # E_comm = p · T_comm                               [Eq.9]
+    e_comm = [devices[i].tx_power_w * t_comm[i] for i in range(n)]
+    # Per-cloud-interval energy E_{i,j}                 [Eq.23]
+    e_interval = [l2 * (e_comm[i] + l1 * e_comp[i]) for i in range(n)]
+    # Per-device round time inside max_j                [inner of Eq.22]
+    per_device_round = [l1 * t_comp[i] + t_comm[i] for i in range(n)]
+    edge_round_max = cp.maximum(*per_device_round)
+    t_backhaul = backhaul_time_s(edge, devices[0].model_size_mb)
+    edge_time = t_backhaul + l2 * edge_round_max         # T_i             [Eq.26]
 
-def create_device_resources_from_params(
-    device_id: str,
-    system_table: Dict[str, any],
-) -> DeviceResources:
-    """Create DeviceResources from system parameters."""
-    # Sample random values within paper-specified ranges
-    import random
-    
-    f_min = random.uniform(0.1, 0.5)
-    f_max = random.uniform(1.0, 5.0)
-    tx_power = random.uniform(0.2, 0.4)
-    distance = random.uniform(100, 200)
-    channel_gain = compute_channel_gain(distance)
-    
-    # Energy budget based on model family
-    model_family = system_table.get("model_family", "CNN")
-    if model_family == "SVM":
-        energy_budget = random.uniform(10, 20)
-        cycles = 1e-5
-        model_size = 0.25
-    else:
-        energy_budget = random.uniform(200, 400)
-        if "MNIST" in model_family:
-            cycles = 1e-4
-            model_size = 2.5
-        else:  # CIFAR
-            cycles = 9e-5 
-            model_size = 1.8
-    
-    return DeviceResources(
-        device_id=device_id,
-        f_min_ghz=f_min,
-        f_max_ghz=f_max,
-        tx_power_w=tx_power,
-        distance_m=distance,
-        channel_gain=channel_gain,
-        energy_budget_j=energy_budget,
-        computation_cycles_giga=cycles,
-        model_size_mb=model_size,
+    constraints: List = []
+    for i, d in enumerate(devices):
+        constraints.append(f[i] >= d.f_min_ghz)              # C5 lower
+        constraints.append(f[i] <= d.f_max_ghz)              # C5 upper
+        constraints.append(b[i] >= 0.0)                      # C6 lower
+        constraints.append(e_interval[i] <= remaining_energy_j[d.device_id])  # P1's C2
+    constraints.append(cp.sum(b) == edge.total_bandwidth_mhz)  # C7
+    constraints.append(edge_time <= remaining_time_s)          # P1's C1
+
+    # Objective: λ_i^T·T_i + Σ_j λ_{i,j}^E · E_{i,j}        [Eq.24]
+    energy_weights = compute_energy_weights(
+        lambda_time=lambda_time,
+        remaining_energy_j={d.device_id: remaining_energy_j[d.device_id] for d in devices},
     )
+    weighted_energy = sum(energy_weights[d.device_id] * e_interval[i] for i, d in enumerate(devices))
+    objective = cp.Minimize(lambda_time * edge_time + weighted_energy)
+
+    problem = cp.Problem(objective, constraints)
+    try:
+        problem.solve(solver=solver, verbose=False)
+    except cp.SolverError as exc:
+        raise RuntimeError(f"P1-RA solver error on edge {edge.edge_id}: {exc}") from exc
+
+    if problem.status not in {"optimal", "optimal_inaccurate"}:
+        raise RuntimeError(
+            f"P1-RA infeasible on edge {edge.edge_id}: status={problem.status}; "
+            f"per Algorithm 1 lines 6-12 the learning process should stop"
+        )
+
+    f_opt = f.value
+    b_opt = b.value
+    allocations = [
+        ResourceAllocation(
+            device_id=d.device_id,
+            cpu_freq_ghz=float(f_opt[i]),
+            bandwidth_mhz=float(b_opt[i]),
+        )
+        for i, d in enumerate(devices)
+    ]
+    energies = {d.device_id: float(e_interval[i].value) for i, d in enumerate(devices)}
+
+    return P1RAResult(
+        edge_id=edge.edge_id,
+        allocations=allocations,
+        edge_time_s=float(edge_time.value),
+        device_energies_j=energies,
+        objective_value=float(problem.value),
+        solver_status=problem.status,
+    )
+
+
+def random_allocation(
+    *,
+    edge: EdgeSpec,
+    devices: List[DeviceSpec],
+    rng: random.Random | None = None,
+) -> List[ResourceAllocation]:
+    """Random-resource baseline used by O&R, F&R, RAF (Section VI.B footnote 2).
+
+    "The CPU frequency of each device is randomly selected from its feasible
+    range, and the wireless bandwidth is evenly distributed to each device."
+    """
+    if not devices:
+        return []
+    rng = rng or random.Random()
+    even_b = edge.total_bandwidth_mhz / len(devices)
+    return [
+        ResourceAllocation(
+            device_id=d.device_id,
+            cpu_freq_ghz=rng.uniform(d.f_min_ghz, d.f_max_ghz),
+            bandwidth_mhz=even_b,
+        )
+        for d in devices
+    ]

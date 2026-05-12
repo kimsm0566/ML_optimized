@@ -3,16 +3,15 @@
 ## 메타데이터
 
 - 작업 id: `2026-04-07_16-48_v01_joint-adaptive-hfl-edge-cloud`
-- source PDF:
-  - `docs/experiments/2026-04-07_16-48_v01_joint-adaptive-hfl-edge-cloud/2_Joint_Adaptive_Aggregation_and_Resource_Allocation_for_Hierarchical_Federated_Learning_Systems_Based_on_Edge-Cloud_Collaboration.pdf`
+- source PDFs:
+  - 본문: `docs/papers/2_Joint_Adaptive_Aggregation_and_Resource_Allocation_for_Hierarchical_Federated_Learning_Systems_Based_on_Edge-Cloud_Collaboration.pdf`
+  - supplementary: `docs/papers/appendix.pdf` (2026-05-05 사용자 추가)
 - extraction scope:
-  - `Section VI`
-  - `Table I`
-  - `Figure 3`
-  - `Figure 5`
-  - `Figure 7`
-  - `Table II`
-- extraction date: `2026-04-07 KST`
+  - `Section VI`, `Table I`
+  - `Figure 3`, `Figure 5`, `Figure 7`, `Table II`
+  - Appendix B (Theorem 1 증명), Appendix D (Lemma 2 증명),
+    Appendix E (search range 정당화), Appendix F (RAF 절차)
+- extraction date: 본문 `2026-04-07 KST`, Appendix `2026-05-05 KST`
 - extraction rule:
   - 이 문서는 local PDF에서 직접 읽은 사실만 적는다.
   - 해석이 필요한 항목은 `해석 메모`로 따로 표시한다.
@@ -299,9 +298,77 @@
 | 100 | Loss | 1.4489 | 1.5732 | 1.4587 | 1.6511 | 1.8291 |
 | 100 | Accuracy | 0.4906 | 0.4838 | 0.4900 | 0.4769 | 0.4401 |
 
+## Appendix B (Proof of Theorem 1)
+
+원문 Eq.(48)-(52). 본문 Eq.(17)의 layout 모호함을 명확히 해결.
+
+- 일반형 (interval q 안의 임의 시점 l):
+  ```
+  G(l, η) = H(l − (q−1)l1·l2, Δ, η)
+          + H(l − ((q−1)l2 + P(l) − 1)·l1, δ, η)
+          + ((l1/2)·P²(l) + P(l) − 2) · H(l1, δ, η)
+  ```
+  with `P(x) = ⌈x/l1 − (q−1)l2⌉`.
+- cloud-aggregation 시점 `l = q·l1·l2`에서 `P = l2`이고 두 번째/세 번째 항이 합쳐져
+  본문 Eq.(17)이 됨:
+  ```
+  G(l1·l2, η) = H(l1·l2, Δ, η) + [1 + (l1/2)·l2² + l2 − 2] · H(l1, δ, η)
+  ```
+- 따라서 본문 Eq.(17)의 OCR 모호함 (`(1+l1/2)^l2` vs 다항식)은 **다항식**으로 확정.
+- `H` 정의 (Eq.50):  `H(x, y, η) = (y/β)·((ηβ + 1)^x − 1) − η·y·x`
+- 구현: `src/hfl/convergence.py` `G(l1, l2, ...)`, `H(x, y, ...)`
+
+## Appendix D (Proof of Lemma 2)
+
+원문 Eq.(54)-(58). 본문 Eq.(20)-(21) ε0 정당화.
+
+- ε0 closed form (Eq.55):
+  ```
+  ε0 = (1 + √(1 + 4·η·φ·ρ·G(l1, l2, η))) / (2·l1·l2·η·φ)
+  ```
+- 결론 (Eq.58):
+  ```
+  F(w^q) − F(w*) ≤ ε0 + ρ·G(l1, l2, η)
+  ```
+- 구현: `src/hfl/convergence.py` `epsilon_zero(...)`, `compute_p1_objective(...)`
+
+## Appendix E (Explanation of Search Range)
+
+본문 Eq.(42)-(45)의 boundary 도출 근거. 핵심 텍스트:
+
+- l1 search range upper bound는 `min(γ·l1, l1max, l1', l1'')`
+- `l1'`: time constraint boundary (`T = T^r`)에서 도출 (Eq.42)
+- `l1''`: device 별 energy budget이 정확히 한계에 닿는다는 가정에서 도출 (Eq.43)
+- next-interval `(l1, l2, F, B)`은 CPS가 미리 알 수 없으므로 **현재 값으로 근사**
+- l2 search range도 같은 절차로 (Eq.44, Eq.45) 도출
+- 구현: `src/controllers/adaptive.py` `appendix_e_search_bounds(...)`
+
+## Appendix F (RAF Procedure)
+
+Yang et al. [14]의 RAF 본문 Step 1-4 verbatim:
+
+- Step 1 (per-edge straggler):
+  ```
+  T^{l1}_i = max_j ( T^comp_{i,j} + T^comm_{i,j} )
+  E^{l1}_i = max_j ( E^comp_{i,j} + E^comm_{i,j} )
+  ```
+- Step 2 (per-device 시간/에너지 기반 frequency):
+  ```
+  l1T(i, j) = ⌊ ( T^{l1}_i − T^comm_{i,j} ) / T^comp_{i,j} ⌋
+  l1E(i, j) = ⌊ ( E^{l1}_i − E^comm_{i,j} ) / E^comp_{i,j} ⌋
+  ```
+- Step 3 (binding constraint 선택):
+  ```
+  l1_{i,j} = min{ l1T(i, j), l1E(i, j) }
+  ```
+- Step 4: 같은 절차로 EPS 단위 cloud aggregation frequency `l2_i`를 도출.
+  EPS 에너지는 본문 Eq.(10) footnote로 무시하므로, 구현은 device round의
+  per-edge max time/energy를 EPS-level "single round" 비용으로 사용.
+- 구현: `src/controllers/raf.py` `compute_raf_schedule(...)`
+
 ## 해석 메모
 
 - `Figure 3`, `Figure 5`, `Figure 7`, `Table II` 재현은 이제 target setup이 source-backed 상태다.
+- Appendix B/D/E/F가 모두 도착해 본문 + supplementary 기준으로 식 매핑이 닫혔다.
 - 아직 source-backed가 아닌 부분:
-  - `RAF` 구현에 필요한 전체 기호 매핑과 equation-level 세부
-  - repeat count, seed policy, preprocessing detail
+  - repeat count, seed policy, preprocessing detail (본문 미기재)

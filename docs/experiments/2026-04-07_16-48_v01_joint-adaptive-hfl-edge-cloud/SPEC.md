@@ -10,16 +10,17 @@
 - 1차 원문 소스:
   - `docs/experiments/2026-04-07_16-48_v01_joint-adaptive-hfl-edge-cloud/2_Joint_Adaptive_Aggregation_and_Resource_Allocation_for_Hierarchical_Federated_Learning_Systems_Based_on_Edge-Cloud_Collaboration.pdf`
 - DOI: `10.1109/TCC.2025.3530681`
-- 상태: `pdf-backed draft v2`
-- 갱신 일시: `2026-04-07 KST`
+- 상태: `pdf-backed active spec; implementation target narrowed to Fig.5/Fig.7`
+- 갱신 일시: `2026-05-12 KST`
 - 담당자: Codex
 
 ## 재현 목표
 
-- 최종 matched target:
-  - `Figure 3`
+- active matched target:
   - `Figure 5`
   - `Figure 7`
+- reference-only / out of current implementation scope:
+  - `Figure 3`
   - `Table II`
 - 재현 우선순위:
   - 1차: 논문 `Section VI` 설정을 source-backed로 고정한다.
@@ -29,6 +30,7 @@
   - 이 문서에 없는 임의 하이퍼파라미터를 넣고 `matched reproduction`이라고 부르지 않는다.
   - local PDF에 없는 내용은 `blocked`로 남긴다.
   - cited reference에만 정의된 모델 구조나 appendix에만 있는 baseline 세부 절차는 추정으로 잠그지 않는다.
+  - `Figure 5` 또는 `Figure 7` 구현/재실행이 끝나면 항상 논문 원본 그림과 구현 export를 직접 비교한다.
 
 ## 고정 조건
 
@@ -185,15 +187,23 @@
 - container requirement: `Docker required`
 - GPU requirement: `required`
 - minimum GPU: `1 x NVIDIA GPU`
+- GPU device 정책:
+  - **반드시 physical GPU 1번만 사용**
+  - GPU 0번은 절대 사용 금지 (다른 워크로드 점유)
+  - host에는 `Quadro RTX 5000` 2장이 index 0, 1로 노출됨
 - container launch baseline:
-  - `docker run --gpus all --rm -it -v $PWD:/workspace -w /workspace <image> bash`
+  - `docker run --gpus '"device=1"' --rm -it -v $PWD:/workspace -w /workspace <image> bash`
+  - 컨테이너 내부 시점: 노출된 GPU 1장이 `cuda:0`로 보임
+  - Python entrypoint의 `--device cuda` 또는 `cuda:0` 인자는 그대로 두면 됨
+- 비-Docker 실행 (예: 단위 검증):
+  - `CUDA_VISIBLE_DEVICES=1` 환경변수를 반드시 설정
 - CPU fallback:
   - 금지
   - GPU 미가용 시 `blocked`로 기록
 
 ## target artifact별 고정 설정
 
-### Figure 3
+### Figure 3 (reference-only)
 
 - 원문 caption:
   - `Values of l1 and l2 obtained by our proposed AHFLP w.r.t control parameter φ under edge-IID and edge-NIID data distribution.`
@@ -250,7 +260,8 @@
     - `RAF`
 - 원문 설명 기반 기대 현상:
   - SVM에서 보인 `φ` 관련 관찰이 `CNN-MNIST`에도 적용됨
-  - baselines `O&R`, `F&O`, `F&R`, `RAF`는 `φ`에 영향받지 않는 flat comparison line으로 표시됨
+  - `O&R`은 optimized aggregation frequency baseline이므로 `φ`에 따라 변함
+  - fixed/RAF baselines `F&O`, `F&R`, `RAF`는 `φ`에 영향받지 않는 flat comparison line으로 표시됨
 
 ### Figure 7
 
@@ -283,7 +294,7 @@
   - `T_max` 증가에 따라 모든 scheme 성능이 개선
   - `AHFLP`가 모든 `T_max`와 두 데이터 분포에서 baselines보다 우수
 
-### Table II
+### Table II (reference-only)
 
 - 원문 caption:
   - `PERFORMANCE OF CNN-CIFAR W.R.T N`
@@ -349,7 +360,8 @@
   - 축 의미와 축 스케일이 같아야 한다.
   - 비교군 이름과 순서가 같아야 한다.
   - plot type이 같아야 한다.
-  - `Table II`의 row/column order가 같아야 한다.
+  - 구현 직후 논문 PDF의 Fig.5/Fig.7과 `exports/fig5.png`, `exports/fig7.png`를 직접 대조해야 한다.
+  - 비교 기록에는 panel 구조, 축 범위/스케일, legend 순서, 정성 추세, baseline ranking, 주요 수치 scale 차이를 남긴다.
 - still blocked:
   - 논문 원본 vector에서 직접 추출한 font size
   - line width와 marker size의 exact numeric value
@@ -357,24 +369,29 @@
 
 ## 구현상 추가로 필요한 보강
 
-- cited architecture recovery:
-  - `CNN-MNIST`는 reference `[2]`의 정확한 layer spec을 확인해야 한다.
-  - `CNN-CIFAR`는 reference `[38]`의 정확한 layer spec을 확인해야 한다.
-- baseline detail recovery:
-  - appendix `E/F` 핵심 절차는 확보했지만 equation-to-code 매핑은 더 필요하다.
-  - `RAF`와 search-range heuristic의 exact variable mapping은 구현 단계에서 다시 닫아야 한다.
-- reproducibility gap:
-  - random seed 수
-  - repeat count
-  - parameter initialization rule
-  - preprocessing detail
-  - framework/library version
+- cited architecture recovery: ✓ done (paper note 참조).
+  - `CNN-MNIST`는 reference `[2]`의 5×5×32 / 5×5×64 / FC512 / softmax (구현: `McMahanCNNMnist`)
+  - `CNN-CIFAR`는 reference `[38]`의 3×3×32/64/128 + FC(512×128) + dropout 0.5 + FC(128×10) (구현: `SuClientSelectionCifar`)
+- baseline detail recovery: ✓ done (2026-05-05 supplementary appendix.pdf 도착으로 닫힘).
+  - Appendix B Eq.52: `G` 계수가 다항식 `1 + (l1/2)·l2² + l2 − 2`로 확정 (본문 Eq.17 OCR 모호함 해소)
+  - Appendix D Eq.55: ε0 closed form 확정
+  - Appendix E: `min(γ·l1, l1max, l1', l1'')` 정당화 + `l1', l1''` 도출 (Eq.42-45)
+  - Appendix F: `RAF` Step 1-4 verbatim, `l1_{i,j}=min(l1T, l1E)` per-device + 같은 절차로 `l2_i`
+  - 구현 매핑 세부는 `SOURCE_EXTRACTION.md` 참조
+- reproducibility gap (여전히 paper에 없음, runtime에서 명시 필요):
+  - repeat count (paper "average over multiple repeats" but 미기재)
+  - random seed policy
+  - parameter initialization rule (PyTorch 기본 사용 중)
+  - preprocessing detail (현재 구현은 MNIST: ToTensor + Normalize(0.1307, 0.3081),
+    CIFAR-10: ToTensor + Normalize((0.4914, 0.4822, 0.4465), (0.2470, 0.2435, 0.2616)))
+  - framework/library version: container `pytorch:2.4.1-cuda11.8-cudnn9-runtime`,
+    `cvxpy>=1.3.0` with Clarabel solver
 
 ## 검증 계획
 
 - docs validation:
   - `PLAN.md`, `SPEC.md`, `SOURCE_EXTRACTION.md`, paper note 용어 일치 확인
-  - `Figure 3`, `Figure 5`, `Figure 7`, `Table II` 설정값 교차검토
+  - `Figure 5`, `Figure 7` 설정값 교차검토
 - code smoke:
   - Docker + GPU에서 `device -> edge -> cloud` 경로 실행
   - `SVM` 또는 `CNN-MNIST` 한 개 이상 end-to-end 통과
@@ -382,8 +399,8 @@
   - touched Python 파일 `python -m py_compile`
 - matched comparison gate:
   - cited architecture와 appendix-dependent baseline detail을 회수한 뒤에만 `matched` 판정
-  - `Table II` 수치와 동일한 metric schema로 비교
-  - `Figure 3`, `Figure 5`, `Figure 7` panel 구조와 추세를 직접 대조
+  - `Figure 5`, `Figure 7` panel 구조와 추세를 직접 대조
+  - 구현 후 비교를 생략한 `fig5`/`fig7` export는 matched-claim evidence로 쓰지 않는다.
 
 ## 산출물
 
@@ -402,9 +419,9 @@
   - figure/table target용 metric schema가 저장되면 가능
 - `Level 3`
   - cited architecture와 appendix-dependent detail까지 고정되고
-  - `Figure 3`, `Figure 5`, `Figure 7`, `Table II`를 논문과 같은 의미 체계로 재현해야만 가능
+  - `Figure 5`, `Figure 7`을 논문과 같은 의미 체계로 재현하고 원본 그림과 직접 비교해야만 가능
 - rejection rule:
   - CPU fallback
   - 논문에 없는 하이퍼파라미터를 임의 고정한 matched claim
-  - `Table II` column order 변경
+  - Fig.5/Fig.7 구현 후 원본 그림과의 직접 비교 누락
   - line plot과 bar plot을 바꿔서 그리는 경우

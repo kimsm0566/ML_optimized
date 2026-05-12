@@ -42,6 +42,13 @@ Treat every claim as one of:
 - `docs/research_harness_summary.md`
 - `docs/agent_operating_model.md`
 
+## Current Active Experiment
+
+- Active implementation target: Su 2025 AHFLP `Figure 5` and `Figure 7` only.
+- `Figure 3` and `Table II` are reference-only unless the user explicitly reopens them.
+- After any Fig.5/Fig.7 implementation, rerun, or export, compare generated outputs directly against the paper's Fig.5/Fig.7 before claiming success.
+- Source of truth: `docs/experiments/ACTIVE_PLAN.md` and `docs/experiments/2026-04-07_16-48_v01_joint-adaptive-hfl-edge-cloud/SPEC.md`.
+
 ## Default Workflow
 
 1. Start from a clear hypothesis.
